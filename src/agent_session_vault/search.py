@@ -72,7 +72,7 @@ def _iter_lines(file_path: Path) -> Iterator[str]:
                 raw = std_zstd.decompress(file_path.read_bytes())
             except Exception as exc:
                 raise SearchIndexDecompressionError(f"zstd decode failed for {file_path}: {exc}") from exc
-            yield from raw.decode("utf-8", errors="replace").splitlines()
+            yield from (line.rstrip("\r") for line in raw.decode("utf-8", errors="replace").split("\n"))
             return
 
         try:
@@ -90,7 +90,7 @@ def _iter_lines(file_path: Path) -> Iterator[str]:
             raise SearchIndexDecompressionError(
                 f"zstd exited {proc.returncode} for {file_path}" + (f": {detail}" if detail else "")
             )
-        yield from proc.stdout.splitlines()
+        yield from (line.rstrip("\r") for line in proc.stdout.split("\n"))
         return
     with file_path.open("r", encoding="utf-8", errors="replace") as fh:
         yield from fh

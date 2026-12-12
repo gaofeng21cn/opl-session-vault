@@ -309,10 +309,16 @@ def _build_openclaw_projection_file(source_path: Path, dest_path: Path) -> dict[
         return build_codex_projection_file(source_path, dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with dest_path.open("w", encoding="utf-8") as dst:
-        for raw in openclaw_read_text(source_path).splitlines():
+        for raw in openclaw_read_text(source_path).split("\n"):
+            raw = raw.rstrip("\r")
             if not raw.strip():
                 continue
-            obj = json.loads(raw)
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
             dst.write(json.dumps(openclaw_project_record(obj), ensure_ascii=False, separators=(",", ":")))
             dst.write("\n")
     return {"source_bytes": source_path.stat().st_size, "dest_bytes": dest_path.stat().st_size}
