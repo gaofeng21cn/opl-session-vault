@@ -314,9 +314,15 @@ def _openclaw_refresh_sqlite(source: Path, destination: Path) -> None:
                 )
                 for sid, encoding, blob in _openclaw_changed_rows(cursor, table, previous_rows, current_rows):
                     payload = openclaw_decompress(blob) if encoding == "zstd" else blob
-                    for seq, line in enumerate(payload.decode("utf-8").splitlines()):
+                    for seq, line in enumerate(payload.decode("utf-8").split("\n")):
+                        line = line.rstrip("\r")
                         if line.strip():
-                            event = json.loads(line)
+                            try:
+                                event = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(event, dict):
+                                continue
                             timestamp = event.get("message", {}).get("timestamp", 0)
                             add(sid, seq, event, timestamp if isinstance(timestamp, (int, float)) else 0)
 

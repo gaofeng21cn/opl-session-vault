@@ -407,3 +407,33 @@ def test_waiting_refresh_reopens_latest_history_after_writer_commits(tmp_path, m
         assert sorted(r["id"] for r in _rows(target)) == ["first", "second"]
         assert b"private-" not in target.read_bytes()
 
+
+def test_openclaw_jsonl_preserves_unicode_line_separators_and_skips_bad_lines(tmp_path):
+    event = _event("u2028")
+    event["message"]["content"] = [{"type": "text", "text": "line1\u2028line2\u2029end"}]
+    raw_line = json.dumps(event, ensure_ascii=False)
+    assert "\u2028" in raw_line and "\u2029" in raw_line
+
+    source = tmp_path / "cold-u2028.jsonl.zst"
+    source.write_bytes(_compress(f"{raw_line}\n{{broken-json-line\n"))
+    local = tmp_path / "local.jsonl"
+    remote = tmp_path / "remote.jsonl"
+    _build_openclaw_projection_file(source, local)
+    namespace = {"__name__": "projection_helper_test"}
+    exec(compile(_remote_helper_source(), "<remote>", "exec"), namespace)
+    namespace["_build_openclaw_projection_file"](source, remote)
+    assert local.read_bytes() == remote.read_bytes()
+    rows = [json.loads(line) for line in local.read_text(encoding="utf-8").splitlines() if line]
+    assert [row["id"] for row in rows] == ["u2028"]
+
+    db_path = tmp_path / "live.sqlite"
+    target = tmp_path / "cache" / "openclaw-agent.sqlite"
+    with _database(db_path) as connection:
+        connection.execute(
+            "INSERT INTO session_transcript_cold_archives VALUES(?,?)",
+            ("session-a", _compress(f"{raw_line}\n{{broken-json-line\n")),
+        )
+        connection.commit()
+    openclaw_prepare_sqlite(db_path, target)
+    assert [row["id"] for row in _rows(target)] == ["u2028"]
+
