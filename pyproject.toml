@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-session-vault"
-version = "0.5.4"
+version = "0.6.0"
 description = "Local-first session vault for multi-machine AI agent histories"
 requires-python = ">=3.12"
 authors = [{ name = "gaofeng" }]
