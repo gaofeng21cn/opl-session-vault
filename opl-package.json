@@ -2,7 +2,7 @@
   "schema_version": "opl.package.v2",
   "identity": {
     "id": "agent-session-vault",
-    "version": "0.5.4",
+    "version": "0.6.0",
     "intent": "extension",
     "name": {
       "zh-CN": "OPL Session Vault",
