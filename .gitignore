@@ -8,6 +8,7 @@ build/
 dist/
 tmp/
 *.egg-info/
+/native/*/target/
 # Local tooling state
 .codegraph/
 

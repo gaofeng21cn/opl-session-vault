@@ -16,6 +16,10 @@ jobs:
           sudo apt-get install -y restic zstd libarchive-tools
           restic version
           bsdtar --version
+      - name: Build and test native Rust kernel (asv-core)
+        run: |
+          cargo test --manifest-path native/asv-core/Cargo.toml
+          cargo build --release --manifest-path native/asv-core/Cargo.toml
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

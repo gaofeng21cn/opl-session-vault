@@ -35,6 +35,10 @@ from .openclaw import (
 )
 from .archive import _sha256_file
 from .config import VaultConfig
+from .native_accel import (
+    native_project_batch,
+    native_project_file as _native_project_file,  # noqa: F401
+)
 
 
 PROJECTION_ROOTS_MANIFEST_NAME = "roots-manifest.json"
@@ -263,6 +267,12 @@ def _open_codex_session_text(path: Path):
 
 
 def build_codex_projection_file(source_path: Path, dest_path: Path) -> dict[str, int]:
+    accel = globals().get("_native_project_file")
+    if accel is not None:
+        native_result = accel(source_path, dest_path, client="codex")
+        if native_result is not None:
+            return native_result
+
     lines: list[str] = []
     token_events = 0
     with _open_codex_session_text(source_path) as handle:
@@ -676,6 +686,7 @@ def refresh_local_home_projection(
     if client_statuses:
         statuses.update(client_statuses)
 
+    pending_writes: list[tuple[_LocalProjectionFile, str, dict[str, int], Path]] = []
     for root in roots:
         seen_clients.add(root.client)
         items = _iter_local_projection_files(root, machine_root / ".source-cache" / "openclaw", dry_run)
@@ -701,16 +712,42 @@ def refresh_local_home_projection(
             files_written += 1
             if dry_run:
                 continue
+            pending_writes.append((item, source_key, signature, destination))
+
+    batch_candidates: list[dict[str, str]] = []
+    for item, _skey, _sig, destination in pending_writes:
+        if item.client == "codex":
+            batch_candidates.append(
+                {"client": "codex", "source": str(item.source_path), "dest": str(destination)}
+            )
+        elif (
+            item.client == "openclaw"
+            and item.source_path.name != "openclaw-agent.sqlite"
+            and not openclaw_is_codex_rollout(item.source_path)
+        ):
+            batch_candidates.append(
+                {"client": "openclaw", "source": str(item.source_path), "dest": str(destination)}
+            )
+
+    batch_results = (
+        native_project_batch(batch_candidates) if len(batch_candidates) >= 2 else None
+    )
+
+    for item, source_key, signature, destination in pending_writes:
+        dest_key = str(destination)
+        if batch_results is not None and dest_key in batch_results and destination.is_file():
+            result = batch_results[dest_key]
+        else:
             result = _project_local_file(item, destination)
-            source_bytes_total += result["source_bytes"]
-            dest_bytes_total += result["dest_bytes"]
-            token_events_total += result.get("token_events", 0)
-            state_files[source_key] = {
-                **signature,
-                "client": item.client,
-                "destination": str(destination),
-                "projected_at": datetime.now(UTC).isoformat(),
-            }
+        source_bytes_total += result["source_bytes"]
+        dest_bytes_total += result["dest_bytes"]
+        token_events_total += result.get("token_events", 0)
+        state_files[source_key] = {
+            **signature,
+            "client": item.client,
+            "destination": dest_key,
+            "projected_at": datetime.now(UTC).isoformat(),
+        }
 
     if not dry_run:
         _prepare_projection_home(config)

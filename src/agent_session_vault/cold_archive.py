@@ -16,6 +16,7 @@ from .archive_maintenance import (
     local_root, no_links, preflight, read_json, session_gate, write_json,
 )
 from .config import VaultConfig
+from .native_accel import native_collect_cold
 
 HISTORY = ("runs", "audit", "audits", "work", "episodes", "history", "recovery", "source-retention", "runtime")
 MATERIALS = ("recovery", "backups", "thread-repair-backups", "retrospection-runs", "worktree-cleanup-evidence", "task-archives")
@@ -64,6 +65,9 @@ def collect(root: Path, source: Path, *, hashes: bool) -> dict:
     no_links(source)
     if source == root or not source.is_relative_to(root):
         raise ValueError("cold unit must be strictly inside Codex home")
+    native_result = native_collect_cold(root, source, hashes=hashes)
+    if native_result is not None:
+        return native_result
     device = root.stat().st_dev
     files, directories, latest = [], [], 0.0
     stack = [source]
