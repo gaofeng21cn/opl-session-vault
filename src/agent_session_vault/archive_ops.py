@@ -434,7 +434,7 @@ def publish_snapshot(
                 total_data_added += summary.data_added
                 total_data_added_packed += summary.data_added_packed
 
-            if manifest.source.kind in {"antigravity_root", "openclaw_root"}:
+            if manifest.source.kind in {"antigravity_root", "openclaw_root", "sqlite_tree"}:
                 # A cold staged member can still share its inode with the live file.
                 _verify_staged_files(manifest, payload_root)
             bound_snapshot = replace(snapshot, restic_snapshot_id=restic_snapshot_id)

@@ -28,7 +28,15 @@ ARCHIVE_KEYS = {
     "password_file",
 }
 ARCHIVE_SOURCE_KEYS = {"path", "kind", "label", "cold_age_days"}
-SUPPORTED_ARCHIVE_SOURCE_KINDS = {"codex_home", "project_root", "antigravity_root", "claude_code", "openclaw_root", "file_tree"}
+SUPPORTED_ARCHIVE_SOURCE_KINDS = {
+    "codex_home",
+    "project_root",
+    "antigravity_root",
+    "claude_code",
+    "openclaw_root",
+    "file_tree",
+    "sqlite_tree",
+}
 
 
 @dataclass(frozen=True)

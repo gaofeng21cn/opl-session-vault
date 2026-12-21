@@ -53,7 +53,7 @@ source_paths = ["~/.codex", "~/workspace/project/.codex"]
 
 显式列表取代自动发现。table 条目必须提供 `path`，可以指定 `label`。
 `kind` 支持 `codex_home`（默认）、`project_root`、`antigravity_root`、`claude_code`、
-`openclaw_root` 和 `file_tree`。来源可以设置非负整数 `cold_age_days`。Antigravity 将它用于裁剪和
+`openclaw_root`、`file_tree` 和 `sqlite_tree`。来源可以设置非负整数 `cold_age_days`。Antigravity 将它用于裁剪和
 `--due-only`，省略时沿用 `[archive].cold_age_days`。
 
 ```toml
@@ -81,6 +81,12 @@ Claude Code 使用 `client = "claude"`，位于 `<home>/.claude` 下时保留 `.
 归档格式。此来源不会被自动发现，也不会进入 Codex 统计。一次性迁移应使用独立的
 `--config`，避免临时来源成为定期任务的输入。查询和恢复使用 `--client files`；默认
 `codex` 类型及其限定的文件选择范围保持不变。
+
+显式配置 `kind = "sqlite_tree"` 时，可将包含在线 SQLite 数据库的目录（如桌面应用
+MCP/设置存储）作为仅归档的 `client = "files"` 记录保存至 `files/<label 或目录名>/...`。
+有效 SQLite 文件会通过在线一致性 `backup()` 快照捕获并归一化为 `journal_mode=DELETE`，
+同时跳过其 `-wal`、`-shm`、`-journal` 附属文件与 `.DS_Store` 并执行 `PRAGMA quick_check(1)`；
+与 `file_tree` 一样，永不执行本地裁剪也不计入统计。
 
 ## 生效回读
 

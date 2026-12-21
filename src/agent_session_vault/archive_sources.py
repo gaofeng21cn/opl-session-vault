@@ -28,7 +28,10 @@ _ARCHIVE_CLIENTS = {
     "claude_code": "claude",
     "openclaw_root": "openclaw",
     "file_tree": "files",
+    "sqlite_tree": "files",
 }
+_SQLITE_TREE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_SQLITE_TREE_EXCLUDED_NAMES = frozenset({".DS_Store"})
 _SQLITE_SUFFIXES = (".db-wal", ".db-shm", ".db")
 _ANTIGRAVITY_CONVERSATION_SUFFIXES = (*_SQLITE_SUFFIXES, ".pb")
 _JSONL_EDGE_BYTES = 64 * 1024
@@ -242,6 +245,8 @@ def _relative_root(config: VaultConfig, path: Path, item: ArchiveSourceConfig) -
         if resolved.is_relative_to(base):
             return resolved.relative_to(home).as_posix()
         return Path(client, item.label or resolved.name).as_posix()
+    if item.kind == "sqlite_tree":
+        return Path("files", _slug(item.label or resolved.name)).as_posix()
     if resolved == home / ".codex":
         return ".codex"
     try:
@@ -542,7 +547,40 @@ def _cleanup_sqlite_artifacts(destination: Path) -> None:
         candidate.unlink(missing_ok=True)
 
 
-def _capture_openclaw_sqlite(path: Path, destination: Path) -> bool:
+def _is_sqlite_file_header(path: Path) -> bool:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(descriptor, "rb") as source:
+            st = os.fstat(source.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            return source.read(len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def _iter_sqlite_tree_files(root: Path) -> Iterable[Path]:
+    for path in sorted(root.rglob("*"), key=str):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.name in _SQLITE_TREE_EXCLUDED_NAMES:
+            continue
+        skip_sidecar = False
+        for suffix in _SQLITE_TREE_SIDECAR_SUFFIXES:
+            if path.name.endswith(suffix):
+                base = path.with_name(path.name[: -len(suffix)])
+                if not base.is_symlink() and base.is_file() and _is_sqlite_file_header(base):
+                    skip_sidecar = True
+                    break
+        if skip_sidecar:
+            continue
+        yield path
+
+
+def _capture_sqlite_consistent(path: Path, destination: Path, *, label: str) -> bool:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
@@ -577,7 +615,7 @@ def _capture_openclaw_sqlite(path: Path, destination: Path) -> bool:
         return False
 
     if before.st_size > 0 and header != _SQLITE_MAGIC:
-        raise ValueError(f"OpenClaw SQLite file has invalid header: {path}")
+        raise ValueError(f"{label} SQLite file has invalid header: {path}")
 
     lstat_now = path.lstat()
     if stat.S_ISLNK(lstat_now.st_mode) or (lstat_now.st_dev, lstat_now.st_ino) != (before.st_dev, before.st_ino):
@@ -597,7 +635,7 @@ def _capture_openclaw_sqlite(path: Path, destination: Path) -> bool:
         _verify_sqlite_file(destination)
     except sqlite3.Error as exc:
         _cleanup_sqlite_artifacts(destination)
-        raise ValueError(f"OpenClaw SQLite online snapshot failed: {path}: {exc}") from exc
+        raise ValueError(f"{label} SQLite online snapshot failed: {path}: {exc}") from exc
     except Exception:
         _cleanup_sqlite_artifacts(destination)
         raise
@@ -605,6 +643,16 @@ def _capture_openclaw_sqlite(path: Path, destination: Path) -> bool:
     os.chmod(destination, stat.S_IMODE(before.st_mode))
     os.utime(destination, ns=(before.st_atime_ns, effective_mtime_ns))
     return False
+
+
+def _capture_openclaw_sqlite(path: Path, destination: Path) -> bool:
+    return _capture_sqlite_consistent(path, destination, label="OpenClaw")
+
+
+def _capture_sqlite_tree_file(path: Path, destination: Path) -> bool:
+    if _is_sqlite_file_header(path):
+        return _capture_sqlite_consistent(path, destination, label="SQLite tree")
+    return _capture_file(path, destination)
 
 
 def _capture_openclaw_file(path: Path, destination: Path, static_before: float) -> bool:
@@ -654,6 +702,8 @@ def _scan_source(
         candidates = _iter_claude_code_files(root)
     elif item.kind == "openclaw_root":
         candidates = _iter_openclaw_files(root)
+    elif item.kind == "sqlite_tree":
+        candidates = _iter_sqlite_tree_files(root)
     elif item.kind == "file_tree":
         candidates = sorted(root.rglob("*"), key=str)
     else:
@@ -673,6 +723,8 @@ def _scan_source(
                     capture_changed = _capture_antigravity_file(path, read_path, static_before)
                 elif item.kind == "openclaw_root":
                     capture_changed = _capture_openclaw_file(path, read_path, static_before)
+                elif item.kind == "sqlite_tree":
+                    capture_changed = _capture_sqlite_tree_file(path, read_path)
                 else:
                     capture_changed = _capture_file(path, read_path)
             except FileNotFoundError:
@@ -707,6 +759,13 @@ def _scan_source(
         if item.kind == "file_tree":
             session_id = f"file-{hashlib.sha256(relative.as_posix().encode('utf-8')).hexdigest()[:24]}"
             start_at, end_at, parse_status = None, None, "opaque"
+        elif item.kind == "sqlite_tree":
+            session_id = f"file-{hashlib.sha256(relative.as_posix().encode('utf-8')).hexdigest()[:24]}"
+            is_sqlite = _is_sqlite_file_header(read_path)
+            mtime = datetime.fromtimestamp(after.st_mtime, UTC).isoformat()
+            time_source = "filesystem_mtime"
+            start_at, end_at = mtime, mtime
+            parse_status = "sqlite" if is_sqlite else "opaque"
         elif source.client == "openclaw":
             session_id = _openclaw_unit_id(root, path)
             is_sqlite = _is_openclaw_sqlite(path)
