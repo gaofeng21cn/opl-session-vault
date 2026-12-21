@@ -440,6 +440,68 @@ def test_explicit_file_tree_round_trip_is_separate_from_codex(tmp_path: Path, mo
     assert (dest / ".codex/._history.bin").read_bytes() == (source / "._history.bin").read_bytes()
 
 
+def test_sqlite_tree_snapshots_live_wal_db_and_is_archive_only(tmp_path: Path) -> None:
+    config_path, _, _ = _config(tmp_path)
+    app_data = tmp_path / "app-support" / "Data"
+    app_data.mkdir(parents=True)
+    config_path.write_text(
+        config_path.read_text().replace(
+            f'source_paths = ["{tmp_path / "home" / ".codex"}"]',
+            f'source_paths = [{{path = "{app_data}", kind = "sqlite_tree", label = "gemini-app-config"}}]',
+        )
+    )
+    store_path = app_data / "custom-local-mcp-servers.store"
+    writer = sqlite3.connect(store_path)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+    writer.execute("INSERT INTO items (name) VALUES ('from-wal')")
+    writer.commit()
+    try:
+        assert store_path.with_name(store_path.name + "-wal").is_file()
+        (app_data / "settings.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (app_data / ".DS_Store").write_bytes(b"ignore")
+
+        config = load_config(config_path)
+        init_backend(config)
+        cycle = archive_cycle(config, machine_id="machine-test", due_only=False, deep=True)
+        assert cycle.status == "verified"
+
+        records = query_catalog(config, client="files")
+        paths = sorted(row.path for row in records)
+        assert paths == [
+            "files/gemini-app-config/custom-local-mcp-servers.store",
+            "files/gemini-app-config/settings.json",
+        ]
+        by_path = {row.path: row for row in records}
+        assert by_path["files/gemini-app-config/custom-local-mcp-servers.store"].parse_status == "sqlite"
+        assert by_path["files/gemini-app-config/settings.json"].parse_status == "opaque"
+
+        config.paths.import_root.mkdir(parents=True, exist_ok=True)
+        assert mirror_stable_layer(config).status == "verified"
+        prune_plan = build_prune_plan(
+            config,
+            now=datetime.now(UTC) + timedelta(days=365),
+            preview_runner=_preview,
+        )
+        assert prune_plan.entries == ()
+        assert prune_plan.skipped.get("client_archive_only") == 2
+
+        dest = tmp_path / "restored-sqlite-tree"
+        restore = build_restore_plan(config, destination=dest, client="files")
+        assert restore_plan(config, restore)["status"] == "verified"
+        restored_db = dest / "files" / "gemini-app-config" / "custom-local-mcp-servers.store"
+        reader = sqlite3.connect(restored_db)
+        try:
+            assert reader.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+            assert reader.execute("SELECT name FROM items").fetchall() == [("from-wal",)]
+        finally:
+            reader.close()
+        assert (dest / "files" / "gemini-app-config" / "settings.json").read_text(encoding="utf-8") == '{"ok": true}\n'
+    finally:
+        writer.close()
+
+
 def test_codex_snapshot_publish_and_deep_verify_reuses_unchanged_objects(tmp_path: Path) -> None:
     config_path, source, backend = _config(tmp_path)
     config = load_config(config_path)

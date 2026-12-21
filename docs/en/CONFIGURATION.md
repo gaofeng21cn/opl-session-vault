@@ -58,7 +58,7 @@ source_paths = ["~/.codex", "~/workspace/project/.codex"]
 An explicit list replaces automatic discovery. Table entries require `path`
 and support an optional `label`. The accepted kinds are `codex_home`
 (the default), `project_root`, `antigravity_root`, `claude_code`, `openclaw_root`,
-and `file_tree`. A source can set a non-negative integer `cold_age_days`.
+`file_tree`, and `sqlite_tree`. A source can set a non-negative integer `cold_age_days`.
 Antigravity uses it for pruning and `--due-only`, falling back to
 `[archive].cold_age_days` when omitted.
 
@@ -90,6 +90,14 @@ archive format. It is never auto-discovered or included in Codex analytics.
 Use a separate `--config` for a one-time import so temporary sources do not
 become recurring inputs. Query and restore these records with `--client files`;
 the default `codex` client and its restricted file selection remain unchanged.
+
+An explicitly configured `kind = "sqlite_tree"` archives a recurring directory
+containing live SQLite databases (such as desktop app MCP/settings stores) as
+archive-only `client = "files"` records under `files/<label-or-name>/...`.
+Valid SQLite files are captured with online-consistent `backup()` snapshots
+normalized to `journal_mode=DELETE` and checked with `PRAGMA quick_check(1)`,
+skipping their `-wal`, `-shm`, and `-journal` sidecars and `.DS_Store`. Like
+`file_tree`, `sqlite_tree` sources are never pruned or included in analytics.
 
 ## Effective Readback
 
