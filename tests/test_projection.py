@@ -399,6 +399,48 @@ def test_projection_checkpoints_sqlite_wal_antigravity_and_extra_clients(tmp_pat
     assert second.files_written >= 1
 
     projected_ag_db = next((local_home_projection_root(config) / ".raw" / "antigravity-extension").rglob("conv-1.db"))
-    with sqlite3.connect(projected_ag_db) as verify_conn:
+    with sqlite3.connect(projected_ag_db.as_uri() + "?mode=ro", uri=True) as verify_conn:
+        journal_mode = verify_conn.execute("PRAGMA journal_mode").fetchone()[0]
         rows = verify_conn.execute("SELECT SUM(tokens) FROM turns").fetchone()
+    assert journal_mode == "delete"
     assert rows[0] == 1400
+    assert projected_ag_db.read_bytes()[18:20] == b"\x01\x01"
+    assert not projected_ag_db.with_name("conv-1.db-wal").exists()
+    assert not projected_ag_db.with_name("conv-1.db-shm").exists()
+
+
+def test_remote_helper_retries_transient_sqlite_source_change(tmp_path: Path) -> None:
+    from agent_session_vault.projection import _remote_helper_source
+
+    source_home = tmp_path / "source-home"
+    ag_dir = source_home / ".gemini" / "antigravity-cli" / "conversations"
+    ag_dir.mkdir(parents=True)
+    db_path = ag_dir / "conv-retry.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, tokens INTEGER)")
+        conn.execute("INSERT INTO turns VALUES (1, 100)")
+
+    ns: dict[str, object] = {}
+    exec(_remote_helper_source(), ns)
+    orig_copy = ns["_copy_sqlite_or_file"]
+    calls = {"n": 0}
+
+    def flaky_copy(src: Path, dst: Path) -> dict[str, int]:
+        calls["n"] += 1
+        res = orig_copy(src, dst)
+        if calls["n"] == 1:
+            with sqlite3.connect(src) as wconn:
+                wconn.execute("INSERT INTO turns VALUES (2, 200)")
+        return res
+
+    ns["_copy_sqlite_or_file"] = flaky_copy
+    blob_root = tmp_path / "blobs"
+    result = ns["_project_to_blob"](
+        {"client": "antigravity-cli", "source_path": db_path, "destination": "antigravity-cli/root/conv-retry.db"},
+        blob_root,
+    )
+    assert calls["n"] == 2
+    assert result["sha256"]
+    blob_path = blob_root / str(result["sha256"])
+    assert blob_path.read_bytes()[18:20] == b"\x01\x01"

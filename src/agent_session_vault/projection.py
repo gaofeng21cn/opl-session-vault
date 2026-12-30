@@ -718,6 +718,9 @@ def _copy_sqlite_or_file(source_path: Path, dest_path: Path) -> dict[str, int]:
                     sqlite3.connect(dest_path, timeout=10.0)
                 ) as dst_conn:
                     src_conn.backup(dst_conn)
+                    dst_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                for suffix in ("-wal", "-shm", "-journal"):
+                    dest_path.with_name(dest_path.name + suffix).unlink(missing_ok=True)
                 return {
                     "source_bytes": source_bytes,
                     "dest_bytes": dest_path.stat().st_size,
@@ -783,6 +786,8 @@ def _project_local_file(item: _LocalProjectionFile, destination: Path) -> dict[s
         return result
     finally:
         temporary.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            temporary.with_name(temporary.name + suffix).unlink(missing_ok=True)
 
 
 def _prepare_projection_home(config: VaultConfig) -> None:
@@ -1114,6 +1119,7 @@ import sqlite3
 import subprocess
 import tarfile
 import tempfile
+import time
 
 UTC = timezone.utc
 
@@ -1495,51 +1501,57 @@ def _load_projection_state(path, roots_identity):
 
 def _project_to_blob(item, blob_root):
     source_path = item["source_path"]
-    before = _projection_signature(source_path)
     blob_root.mkdir(parents=True, exist_ok=True)
     temp_name = hashlib.sha1(item["destination"].encode("utf-8")).hexdigest()
     temporary = blob_root / f".{os.getpid()}-{temp_name}.tmp"
-    if temporary.exists():
-        temporary.unlink()
-    try:
-        if item["client"] == "codex":
-            result = _build_codex_projection_file(source_path, temporary)
-        elif item["client"] in {"antigravity-cli", "antigravity-extension"}:
-            result = _copy_sqlite_or_file(source_path, temporary)
-        elif item["client"] in {"gemini", "antigravity", "zcode", "claude", "dsh", "grok"}:
-            shutil.copy2(source_path, temporary)
-            result = {
-                "source_bytes": source_path.stat().st_size,
-                "dest_bytes": temporary.stat().st_size,
-                "token_events": 0,
-            }
-        elif item["client"] == "openclaw":
-            result = _build_openclaw_projection_file(source_path, temporary)
-            result["token_events"] = 0
-        else:
-            raise RuntimeError(f"unsupported projection client: {item['client']}")
-        after = _projection_signature(source_path)
-        if after != before:
-            raise RuntimeError(f"source changed during projection: {source_path}")
-        digest = _sha256_file(temporary)
-        blob_path = blob_root / digest
-        if blob_path.is_file():
-            temporary.unlink()
-        else:
-            temporary.replace(blob_path)
-        return {
-            "client": item["client"],
-            "source_path": str(source_path),
-            "size": before["size"],
-            "mtime_ns": before["mtime_ns"],
-            "sha256": digest,
-            "source_bytes": int(result["source_bytes"]),
-            "dest_bytes": int(result["dest_bytes"]),
-            "token_events": int(result.get("token_events", 0)),
-        }
-    finally:
+    for attempt in range(3):
+        before = _projection_signature(source_path)
         if temporary.exists():
             temporary.unlink()
+        try:
+            if item["client"] == "codex":
+                result = _build_codex_projection_file(source_path, temporary)
+            elif item["client"] in {"antigravity-cli", "antigravity-extension"}:
+                result = _copy_sqlite_or_file(source_path, temporary)
+            elif item["client"] in {"gemini", "antigravity", "zcode", "claude", "dsh", "grok"}:
+                shutil.copy2(source_path, temporary)
+                result = {
+                    "source_bytes": source_path.stat().st_size,
+                    "dest_bytes": temporary.stat().st_size,
+                    "token_events": 0,
+                }
+            elif item["client"] == "openclaw":
+                result = _build_openclaw_projection_file(source_path, temporary)
+                result["token_events"] = 0
+            else:
+                raise RuntimeError(f"unsupported projection client: {item['client']}")
+            after = _projection_signature(source_path)
+            if after != before:
+                if attempt < 2:
+                    time.sleep(0.2)
+                    continue
+                raise RuntimeError(f"source changed during projection: {source_path}")
+            digest = _sha256_file(temporary)
+            blob_path = blob_root / digest
+            if blob_path.is_file():
+                temporary.unlink()
+            else:
+                temporary.replace(blob_path)
+            return {
+                "client": item["client"],
+                "source_path": str(source_path),
+                "size": before["size"],
+                "mtime_ns": before["mtime_ns"],
+                "sha256": digest,
+                "source_bytes": int(result["source_bytes"]),
+                "dest_bytes": int(result["dest_bytes"]),
+                "token_events": int(result.get("token_events", 0)),
+            }
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+            for suffix in ("-wal", "-shm", "-journal"):
+                temporary.with_name(temporary.name + suffix).unlink(missing_ok=True)
 
 
 def _refresh_projection_files(items, previous_state, blob_root):
