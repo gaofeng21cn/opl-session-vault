@@ -55,7 +55,7 @@ def _run_json(command: list[str], *, timeout_seconds: float) -> dict[str, object
         raise RuntimeError(f"command did not return JSON: {text[-500:]}") from exc
     if not isinstance(payload, dict):
         raise RuntimeError("command JSON must be an object")
-    if completed.returncode not in {0, 2}:
+    if completed.returncode not in {0, 1, 2}:
         raise RuntimeError(completed.stderr.strip() or f"command returned exit {completed.returncode}")
     return payload
 

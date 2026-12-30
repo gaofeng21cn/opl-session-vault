@@ -146,7 +146,6 @@ def test_sync_fleet_runs_remote_nodes_concurrently_and_preserves_order(tmp_path:
     assert [item.status for item in result.results] == ["local_projection", "synced", "synced"]
 
 
-
 def test_sync_fleet_node_uses_ssh_fallback_when_skipped_for_drift(tmp_path: Path, monkeypatch) -> None:
     from agent_session_vault.fleet import sync_fleet_node
 
@@ -183,3 +182,21 @@ def test_sync_fleet_node_uses_ssh_fallback_when_skipped_for_drift(tmp_path: Path
     )
     assert res.status == "synced"
     assert res.payload["ssh_fallback"]["transport"] == "ssh_readonly_fallback"
+
+
+def test_run_json_accepts_exit_code_one_with_valid_json_object(monkeypatch) -> None:
+    from agent_session_vault.fleet import _run_json
+
+    skipped_payload = {
+        "status": "skipped",
+        "node_id": "gaofeng-mbp-m1max",
+        "admission": {"approved": True, "availability": "offline_expected"},
+    }
+
+    class Completed:
+        returncode = 1
+        stdout = json.dumps(skipped_payload)
+        stderr = ""
+
+    monkeypatch.setattr("agent_session_vault.fleet.subprocess.run", lambda *args, **kwargs: Completed())
+    assert _run_json(["opl-fleet", "data-job", "run", "gaofeng-mbp-m1max"], timeout_seconds=10) == skipped_payload
