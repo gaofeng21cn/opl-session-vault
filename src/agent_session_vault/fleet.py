@@ -109,6 +109,123 @@ def _base_snapshot_id(config: VaultConfig, import_name: str) -> str | None:
     return snapshot_id if isinstance(snapshot_id, str) and snapshot_id else None
 
 
+
+def _resolve_fleet_ssh_targets(config: VaultConfig, node_id: str) -> list[str]:
+    candidates: list[str] = []
+    routes_path = config.paths.home / ".config" / "opl-flow" / "fleet" / "routes.json"
+    if routes_path.is_file():
+        try:
+            payload = json.loads(routes_path.read_text(encoding="utf-8"))
+            route = (payload.get("routes") or {}).get(node_id)
+            if isinstance(route, dict):
+                for key in ("lan_ssh", "ssh", "lan_host", "tailscale_host"):
+                    val = route.get(key)
+                    if isinstance(val, str) and val.strip() and val.strip() not in candidates:
+                        candidates.append(val.strip())
+        except (OSError, json.JSONDecodeError):
+            pass
+    if node_id not in candidates:
+        candidates.append(node_id)
+    return candidates
+
+
+def _should_attempt_ssh_projection_fallback(payload: dict[str, object]) -> bool:
+    if str(payload.get("status") or "") != "skipped":
+        return False
+    admission = payload.get("admission")
+    if not isinstance(admission, dict) or admission.get("approved") is not True:
+        return False
+    return True
+
+
+def _run_ssh_projection_fallback(
+    ssh_targets: list[str],
+    script: str,
+    local_bundle_dir: Path,
+    *,
+    timeout_seconds: float,
+) -> dict[str, object] | None:
+    ssh_base = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=4",
+        "-o",
+        "ConnectionAttempts=1",
+    ]
+    chosen_host: str | None = None
+    for target in ssh_targets:
+        try:
+            probe = subprocess.run(
+                [*ssh_base, target, "python3 -c 'import sys; print(sys.version_info[0])'"],
+                text=True,
+                capture_output=True,
+                timeout=6,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0 and probe.stdout.strip() == "3":
+            chosen_host = target
+            break
+    if chosen_host is None:
+        return None
+
+    export_run = subprocess.run(
+        [*ssh_base, chosen_host, "python3 -"],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=timeout_seconds,
+        check=False,
+    )
+    if export_run.returncode != 0:
+        raise RuntimeError(
+            f"remote SSH projection failed on {chosen_host} (exit {export_run.returncode}): "
+            f"{export_run.stderr.strip()[-400:]}"
+        )
+    lines = [ln.strip() for ln in export_run.stdout.splitlines() if ln.strip().startswith("{")]
+    if not lines:
+        raise RuntimeError(f"remote SSH projection on {chosen_host} produced no JSON receipt")
+    remote_receipt = json.loads(lines[-1])
+    remote_bundle_dir = remote_receipt.get("bundle_dir")
+    if not isinstance(remote_bundle_dir, str) or not remote_bundle_dir:
+        raise RuntimeError(f"remote SSH projection receipt missing bundle_dir on {chosen_host}")
+
+    if local_bundle_dir.exists():
+        shutil.rmtree(local_bundle_dir)
+    local_bundle_dir.mkdir(parents=True, exist_ok=True)
+    fetch_cmd = [
+        *ssh_base,
+        chosen_host,
+        f"tar -cf - -C {json.dumps(remote_bundle_dir)} .",
+    ]
+    with subprocess.Popen(fetch_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as remote_tar:
+        assert remote_tar.stdout is not None
+        unpack = subprocess.run(
+            ["bsdtar", "-xf", "-", "-C", str(local_bundle_dir)],
+            stdin=remote_tar.stdout,
+            capture_output=True,
+            timeout=min(timeout_seconds, 600),
+            check=False,
+        )
+        remote_tar.stdout.close()
+        remote_rc = remote_tar.wait(timeout=15)
+        remote_err = (remote_tar.stderr.read().decode("utf-8", errors="replace") if remote_tar.stderr else "").strip()
+    if remote_rc != 0 or unpack.returncode != 0:
+        shutil.rmtree(local_bundle_dir, ignore_errors=True)
+        raise RuntimeError(
+            f"failed fetching remote projection bundle from {chosen_host}: "
+            f"tar={remote_rc} bsdtar={unpack.returncode} {remote_err[-300:]}"
+        )
+    return {
+        "transport": "ssh_readonly_fallback",
+        "ssh_target": chosen_host,
+        "remote_receipt": remote_receipt,
+    }
+
+
 def sync_fleet_node(
     config: VaultConfig,
     node_id: str,
@@ -152,6 +269,16 @@ def sync_fleet_node(
         )
         payload = _run_json(command, timeout_seconds=timeout_seconds + 30)
     status = str(payload.get("status") or "unknown")
+    if status != "completed" and _should_attempt_ssh_projection_fallback(payload):
+        ssh_fallback = _run_ssh_projection_fallback(
+            _resolve_fleet_ssh_targets(config, node_id),
+            script,
+            local_bundle_dir,
+            timeout_seconds=timeout_seconds,
+        )
+        if ssh_fallback is not None:
+            payload = {**payload, "status": "completed", "ssh_fallback": ssh_fallback}
+            status = "completed"
     if status != "completed":
         return FleetSyncResult(
             node_id=node_id,
@@ -166,9 +293,10 @@ def sync_fleet_node(
         local_bundle_dir,
         import_name=import_name,
     )
-    for sibling in local_bundle_dir.parent.iterdir():
-        if sibling.is_dir() and sibling != local_bundle_dir:
-            shutil.rmtree(sibling)
+    if local_bundle_dir.parent.exists():
+        for sibling in local_bundle_dir.parent.iterdir():
+            if sibling.is_dir() and sibling != local_bundle_dir:
+                shutil.rmtree(sibling)
     return FleetSyncResult(
         node_id=node_id,
         import_name=import_name,

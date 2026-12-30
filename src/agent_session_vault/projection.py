@@ -49,12 +49,31 @@ LOCAL_PROJECTION_INVENTORY_NAME = ".projection-inventory.json"
 PROJECTION_METADATA_NAMES = {PROJECTION_ROOTS_MANIFEST_NAME, PROJECTION_INVENTORY_NAME}
 LOCAL_HOME_IMPORT_NAME = "local-home"
 LOCAL_HOME_STATE_NAME = ".local-home-projection-state.json"
-LOCAL_HOME_CLIENTS = ("codex", "gemini", "openclaw", "antigravity", "zcode")
+LOCAL_HOME_CLIENTS = (
+    "codex",
+    "gemini",
+    "openclaw",
+    "antigravity",
+    "antigravity-cli",
+    "antigravity-extension",
+    "zcode",
+    "claude",
+    "dsh",
+    "grok",
+)
 HOME_CLIENT_SOURCE_SPECS = (
     ("codex", ".codex"),
     ("gemini", ".gemini"),
     ("openclaw", ".openclaw"),
     ("zcode", ".zcode"),
+    ("antigravity-cli", ".gemini/antigravity-cli/conversations"),
+    ("antigravity-extension", ".gemini/antigravity/conversations"),
+    ("antigravity-extension", ".gemini/antigravity-ide/conversations"),
+    ("antigravity-extension", ".gemini/antigravity-insiders/conversations"),
+    ("claude", ".claude"),
+    ("dsh", ".dsh/sessions"),
+    ("grok", ".grok/sessions"),
+    ("grok", ".grok/agent-host/sessions"),
 )
 CODEX_PROJECTION_VERSION = 4
 CODEX_USAGE_RECORD_FIELDS = (
@@ -560,6 +579,50 @@ def _iter_local_projection_files(root: DiscoveredRoot, cache_root: Path, dry_run
             )
         return files
 
+    if root.client in {"antigravity-cli", "antigravity-extension"}:
+        for source_path in _iter_antigravity_conversation_files(root.source_path):
+            files.append(
+                _LocalProjectionFile(
+                    client=root.client,
+                    source_path=source_path,
+                    relative_destination=Path(root.client) / root.root_id / source_path.relative_to(root.source_path),
+                )
+            )
+        return files
+
+    if root.client == "claude":
+        for source_path in _iter_claude_session_files(root.source_path):
+            files.append(
+                _LocalProjectionFile(
+                    client="claude",
+                    source_path=source_path,
+                    relative_destination=Path("claude") / root.root_id / source_path.relative_to(root.source_path),
+                )
+            )
+        return files
+
+    if root.client == "dsh":
+        for source_path in _iter_dsh_session_files(root.source_path):
+            files.append(
+                _LocalProjectionFile(
+                    client="dsh",
+                    source_path=source_path,
+                    relative_destination=Path("dsh") / root.root_id / source_path.relative_to(root.source_path),
+                )
+            )
+        return files
+
+    if root.client == "grok":
+        for source_path in _iter_grok_session_files(root.source_path):
+            files.append(
+                _LocalProjectionFile(
+                    client="grok",
+                    source_path=source_path,
+                    relative_destination=Path("grok") / root.root_id / source_path.relative_to(root.source_path),
+                )
+            )
+        return files
+
     if root.client == "zcode":
         if root.kind == "generated_usage":
             files.append(
@@ -583,9 +646,96 @@ def _iter_local_projection_files(root: DiscoveredRoot, cache_root: Path, dry_run
     return files
 
 
-def _local_projection_signature(path: Path) -> dict[str, int]:
+def _iter_antigravity_conversation_files(source_root: Path) -> list[Path]:
+    files = {
+        path
+        for pattern in ("*.db", "*.pb", "*.jsonl")
+        for path in source_root.rglob(pattern)
+        if path.is_file() and not path.name.startswith(".")
+    }
+    return sorted(files)
+
+
+def _iter_claude_session_files(source_root: Path) -> list[Path]:
+    files: set[Path] = set()
+    for sub in ("projects", "transcripts"):
+        bucket = source_root / sub
+        if bucket.is_dir():
+            files.update(p for p in bucket.rglob("*.jsonl") if p.is_file())
+    return sorted(files)
+
+
+def _iter_dsh_session_files(source_root: Path) -> list[Path]:
+    files = {
+        path
+        for pattern in ("*.jsonl", "*.jsonl.zst", "*.jsonl.zstd", "*.jsonl.gz")
+        for path in source_root.rglob(pattern)
+        if path.is_file()
+    }
+    return sorted(files)
+
+
+def _iter_grok_session_files(source_root: Path) -> list[Path]:
+    files = {
+        path
+        for pattern in ("*.jsonl", "summary.json")
+        for path in source_root.rglob(pattern)
+        if path.is_file() and not path.name.endswith(".lock")
+    }
+    return sorted(files)
+
+
+def _sqlite_wal_aware_signature(path: Path) -> dict[str, int]:
     stat = path.stat()
-    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    size = stat.st_size
+    mtime_ns = stat.st_mtime_ns
+    if path.suffix == ".db":
+        wal_path = Path(f"{path}-wal")
+        try:
+            if wal_path.is_file():
+                wal_stat = wal_path.stat()
+                size += wal_stat.st_size
+                mtime_ns = max(mtime_ns, wal_stat.st_mtime_ns)
+        except OSError:
+            pass
+    return {"size": size, "mtime_ns": mtime_ns}
+
+
+def _copy_sqlite_or_file(source_path: Path, dest_path: Path) -> dict[str, int]:
+    source_bytes = _sqlite_wal_aware_signature(source_path)["size"]
+    if source_path.suffix == ".db":
+        try:
+            with source_path.open("rb") as fh:
+                magic = fh.read(16)
+        except OSError:
+            magic = b""
+        if magic.startswith(b"SQLite format 3"):
+            if dest_path.exists():
+                dest_path.unlink()
+            try:
+                source_uri = source_path.resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(source_uri, uri=True, timeout=10.0)) as src_conn, closing(
+                    sqlite3.connect(dest_path, timeout=10.0)
+                ) as dst_conn:
+                    src_conn.backup(dst_conn)
+                return {
+                    "source_bytes": source_bytes,
+                    "dest_bytes": dest_path.stat().st_size,
+                    "token_events": 0,
+                }
+            except sqlite3.Error:
+                if dest_path.exists():
+                    dest_path.unlink()
+    shutil.copy2(source_path, dest_path)
+    return {
+        "source_bytes": source_path.stat().st_size,
+        "dest_bytes": dest_path.stat().st_size,
+        "token_events": 0,
+    }
+
+
+def _local_projection_signature(path: Path) -> dict[str, int]:
+    return _sqlite_wal_aware_signature(path)
 
 
 def _load_local_home_state(path: Path) -> dict[str, object]:
@@ -615,7 +765,9 @@ def _project_local_file(item: _LocalProjectionFile, destination: Path) -> dict[s
     try:
         if item.client == "codex":
             result = build_codex_projection_file(item.source_path, temporary)
-        elif item.client in {"gemini", "antigravity", "zcode"}:
+        elif item.client in {"antigravity-cli", "antigravity-extension"}:
+            result = _copy_sqlite_or_file(item.source_path, temporary)
+        elif item.client in {"gemini", "antigravity", "zcode", "claude", "dsh", "grok"}:
             shutil.copy2(item.source_path, temporary)
             result = {
                 "source_bytes": item.source_path.stat().st_size,
@@ -1263,6 +1415,38 @@ def _build_projection_plan(machine_name, import_name, roots, source_home, state_
                     file_path,
                     Path("antigravity") / root["root_id"] / file_path.relative_to(source_path),
                 )
+        elif client in {"antigravity-cli", "antigravity-extension"}:
+            for file_path in _iter_antigravity_conversation_files(source_path):
+                _add_projection_file(
+                    items,
+                    client,
+                    file_path,
+                    Path(client) / root["root_id"] / file_path.relative_to(source_path),
+                )
+        elif client == "claude":
+            for file_path in _iter_claude_session_files(source_path):
+                _add_projection_file(
+                    items,
+                    client,
+                    file_path,
+                    Path("claude") / root["root_id"] / file_path.relative_to(source_path),
+                )
+        elif client == "dsh":
+            for file_path in _iter_dsh_session_files(source_path):
+                _add_projection_file(
+                    items,
+                    client,
+                    file_path,
+                    Path("dsh") / root["root_id"] / file_path.relative_to(source_path),
+                )
+        elif client == "grok":
+            for file_path in _iter_grok_session_files(source_path):
+                _add_projection_file(
+                    items,
+                    client,
+                    file_path,
+                    Path("grok") / root["root_id"] / file_path.relative_to(source_path),
+                )
         elif client == "zcode":
             if root.get("kind") == "generated_usage":
                 for file_path in sorted(source_path.glob("*.jsonl")):
@@ -1286,8 +1470,7 @@ def _build_projection_plan(machine_name, import_name, roots, source_home, state_
 
 
 def _projection_signature(path):
-    stat = path.stat()
-    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    return _sqlite_wal_aware_signature(path)
 
 
 def _load_projection_state(path, roots_identity):
@@ -1321,7 +1504,9 @@ def _project_to_blob(item, blob_root):
     try:
         if item["client"] == "codex":
             result = _build_codex_projection_file(source_path, temporary)
-        elif item["client"] in {"gemini", "antigravity", "zcode"}:
+        elif item["client"] in {"antigravity-cli", "antigravity-extension"}:
+            result = _copy_sqlite_or_file(source_path, temporary)
+        elif item["client"] in {"gemini", "antigravity", "zcode", "claude", "dsh", "grok"}:
             shutil.copy2(source_path, temporary)
             result = {
                 "source_bytes": source_path.stat().st_size,
@@ -1500,7 +1685,21 @@ def main():
     else:
         state_dir = staging_dir / ".projection-state"
 
-    client_statuses = {client: "skipped_unavailable" for client in ("codex", "gemini", "openclaw", "antigravity", "zcode")}
+    client_statuses = {
+        client: "skipped_unavailable"
+        for client in (
+            "codex",
+            "gemini",
+            "openclaw",
+            "antigravity",
+            "antigravity-cli",
+            "antigravity-extension",
+            "zcode",
+            "claude",
+            "dsh",
+            "grok",
+        )
+    }
     antigravity_status, antigravity_cache = _sync_antigravity_cache(tokscale_package, source_home, state_dir)
     client_statuses["antigravity"] = antigravity_status
     antigravity_sessions = antigravity_cache / "sessions"
@@ -1529,7 +1728,7 @@ def main():
         client = rule["client"]
         source_path = _expand_user_like(rule["path"], source_home)
         if (
-            client in {"codex", "gemini", "openclaw"}
+            client in {"codex", "gemini", "openclaw", "antigravity-cli", "antigravity-extension", "claude", "dsh", "grok"}
             and source_path.exists()
             and client_statuses.get(client) == "skipped_unavailable"
         ):
@@ -1706,6 +1905,12 @@ if __name__ == "__main__":
             _zcode_usage_key,
             _strip_codex_compression_suffix,
             _iter_codex_session_files,
+            _iter_antigravity_conversation_files,
+            _iter_claude_session_files,
+            _iter_dsh_session_files,
+            _iter_grok_session_files,
+            _sqlite_wal_aware_signature,
+            _copy_sqlite_or_file,
             _build_openclaw_projection_file,
         )
     )

@@ -144,3 +144,42 @@ def test_sync_fleet_runs_remote_nodes_concurrently_and_preserves_order(tmp_path:
     assert [item.node_id for item in result.results] == ["controller", "node-a", "node-b"]
     assert [item.import_name for item in result.results] == ["controller", "node-a", "node-b"]
     assert [item.status for item in result.results] == ["local_projection", "synced", "synced"]
+
+
+
+def test_sync_fleet_node_uses_ssh_fallback_when_skipped_for_drift(tmp_path: Path, monkeypatch) -> None:
+    from agent_session_vault.fleet import sync_fleet_node
+
+    config = _config(tmp_path)
+    skipped_payload = {
+        "status": "skipped",
+        "node_id": "node-a",
+        "admission": {
+            "approved": True,
+            "availability": "online",
+            "failures": ["node_not_current", "inventory_not_fresh"],
+            "ssh": {"configured": True, "reachable": True},
+        },
+    }
+    monkeypatch.setattr("agent_session_vault.fleet._run_json", lambda *args, **kwargs: skipped_payload)
+    monkeypatch.setattr(
+        "agent_session_vault.fleet._run_ssh_projection_fallback",
+        lambda targets, script, dest, timeout_seconds: {
+            "transport": "ssh_readonly_fallback",
+            "ssh_target": targets[0],
+        },
+    )
+    monkeypatch.setattr(
+        "agent_session_vault.fleet.import_machine_projection",
+        lambda cfg, node_id, bundle_dir, import_name=None: _bundle(node_id, bundle_dir),
+    )
+
+    res = sync_fleet_node(
+        config,
+        "node-a",
+        fleet_command="opl-fleet",
+        instance=None,
+        timeout_seconds=30,
+    )
+    assert res.status == "synced"
+    assert res.payload["ssh_fallback"]["transport"] == "ssh_readonly_fallback"

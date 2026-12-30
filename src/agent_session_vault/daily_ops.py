@@ -213,6 +213,38 @@ def _parse_profile_url(output: str) -> str | None:
     return match.group(0).rstrip(".,") if match else None
 
 
+def _parse_profile_totals(output: str) -> dict[str, object] | None:
+    text = _strip_ansi(output)
+    section = re.search(
+        r"Profile totals:\s*(?:\n[ \t]+[^\r\n]+)+",
+        text,
+    )
+    if not section:
+        return None
+    block = section.group(0)
+    tokens_m = re.search(r"Total tokens:\s*([\d,]+)", block)
+    cost_m = re.search(r"Total cost:\s*\$([\d,.]+)", block)
+    days_m = re.search(r"Active days:\s*([\d,]+)", block)
+    sub_m = re.search(r"Submission ID:\s*([^\s]+)", block)
+    if not tokens_m:
+        return None
+    out: dict[str, object] = {
+        "total_tokens": int(tokens_m.group(1).replace(",", "")),
+    }
+    if cost_m:
+        out["total_cost"] = f"${cost_m.group(1)}"
+    if days_m:
+        out["active_days"] = int(days_m.group(1).replace(",", ""))
+    if sub_m:
+        out["submission_id"] = sub_m.group(1)
+    return out
+
+
+def _has_blocked_antigravity_generation_warning(output: str) -> bool:
+    text = _strip_ansi(output)
+    return "No Antigravity token or cost changes were applied" in text
+
+
 def _parse_submit_error(output: str) -> str | None:
     # Preserve CLI evidence, including transport detail, without interpreting
     # server delivery or treating pricing warnings as the submission failure.
@@ -561,10 +593,20 @@ def run_daily_tokscale(
             timeout_seconds=submit_timeout_seconds,
         )
         submit_stats = _parse_tokscale_stats(submit.output)
+        profile_totals = _parse_profile_totals(submit.output)
+        antigravity_blocked = _has_blocked_antigravity_generation_warning(submit.output)
         numeric_stats = submit_stats or preview_stats
-        confirmed = submit.returncode == 0 and "Successfully submitted!" in _strip_ansi(submit.output)
+        confirmed = (
+            submit.returncode == 0
+            and "Successfully submitted!" in _strip_ansi(submit.output)
+            and not antigravity_blocked
+        )
         receipt_complete = confirmed and numeric_stats is not None
-        submit_error = _parse_submit_error(submit.output) if not confirmed else None
+        submit_error = (
+            "Antigravity generation incomplete: submit antigravity, antigravity-cli, and antigravity-extension together"
+            if antigravity_blocked
+            else (_parse_submit_error(submit.output) if not confirmed else None)
+        )
         payload["tokscale"] = {
             "submit_status": "confirmed" if confirmed else "unconfirmed",
             "version": version,
@@ -577,6 +619,7 @@ def run_daily_tokscale(
                 "submit" if submit_stats is not None else "pre-submit official preview" if preview_stats else "unavailable"
             ),
             "statistics": numeric_stats,
+            **({"profile_totals": profile_totals} if profile_totals is not None else {}),
             "profile_url": _parse_profile_url(submit.output),
             "submit_exit_code": submit.returncode,
             "submit_error": submit_error,

@@ -140,8 +140,8 @@ def _write_cached_contract(run_root: Path) -> None:
             {
                 "schema_version": 1,
                 "tokscale_version": "4.5.2",
-                "clients": ["codex", "gemini", "openclaw", "antigravity", "zcode"],
-                "client_args": ["-c", "codex,gemini,openclaw,antigravity,zcode"],
+                "clients": list(daily_ops.DEFAULT_CLIENTS),
+                "client_args": ["-c", ",".join(daily_ops.DEFAULT_CLIENTS)],
                 "dry_run": True,
                 "verified_at": "2026-07-14T00:00:00+00:00",
             }
@@ -424,3 +424,85 @@ def test_daily_tokscale_rejects_concurrent_run(tmp_path: Path) -> None:
 
     assert result.exit_code == 2
     assert result.payload["status"] == "already_running"
+
+
+
+def test_daily_tokscale_upgrades_legacy_five_client_contract_and_parses_profile_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = load_config(_write_config(tmp_path))
+    run_root = tmp_path / "ops"
+    run_root.mkdir(parents=True, exist_ok=True)
+    (run_root / "submit-contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tokscale_version": "4.5.2",
+                "clients": ["codex", "gemini", "openclaw", "antigravity", "zcode"],
+                "client_args": ["-c", "codex,gemini,openclaw,antigravity,zcode"],
+                "dry_run": True,
+                "verified_at": "2026-07-14T00:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+    _install_fleet_fake(monkeypatch, tmp_path)
+
+    def fake_run(command, *, env, log_path, timeout_seconds, on_pid):
+        calls.append(command)
+        if command[:3] == ["npm", "view", "tokscale"]:
+            output = "4.5.2\n"
+        elif command[-2:] == ["antigravity", "sync"]:
+            output = "Antigravity sync\ndetected connections: 0\n"
+        elif "--help" in command:
+            output = HELP_OUTPUT
+        elif "--dry-run" in command:
+            output = STATS_OUTPUT + "\nDry run - not submitting data.\n"
+        else:
+            output = (
+                STATS_OUTPUT
+                + "\nSuccessfully submitted!\n\n  Profile totals:\n    Submission ID: sub-123\n"
+                + "    Total tokens: 892,123,456,789\n    Total cost: $565123.45\n    Active days: 339\n"
+                + "  View your profile: https://tokscale.ai/u/test\n"
+            )
+        log_path.write_text(output, encoding="utf-8")
+        return CommandResult(returncode=0, output=output, duration_seconds=0.1, pid=4321)
+
+    monkeypatch.setattr("agent_session_vault.daily_ops._run_logged_command", fake_run)
+    result = run_daily_tokscale(config, run_root=run_root)
+
+    assert result.exit_code == 0
+    assert result.payload["tokscale"]["contract_checked"] is True
+    assert result.payload["tokscale"]["profile_totals"] == {
+        "total_tokens": 892_123_456_789,
+        "total_cost": "$565123.45",
+        "active_days": 339,
+        "submission_id": "sub-123",
+    }
+    final_submit = [c for c in calls if "submit" in c and "--help" not in c and "--dry-run" not in c]
+    assert len(final_submit) == 1
+    assert "antigravity-cli" in final_submit[0][-1]
+    assert "antigravity-extension" in final_submit[0][-1]
+
+
+def test_daily_tokscale_blocks_incomplete_antigravity_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = load_config(_write_config(tmp_path))
+    run_root = tmp_path / "ops"
+    _write_cached_contract(run_root)
+    _install_fleet_fake(monkeypatch, tmp_path)
+    calls: list[list[str]] = []
+    _install_command_fake(
+        monkeypatch,
+        calls,
+        submit_warning="Warnings:\n  - Preserved Antigravity sources together: No Antigravity token or cost changes were applied.\n",
+    )
+
+    result = run_daily_tokscale(config, run_root=run_root)
+
+    assert result.exit_code == 1
+    assert result.payload["status"] == "unconfirmed"
+    assert "Antigravity generation incomplete" in str(result.payload["tokscale"]["submit_error"])

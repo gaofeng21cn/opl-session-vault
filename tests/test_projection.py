@@ -360,3 +360,45 @@ def test_fleet_projection_request_exports_delta_and_imports_it(tmp_path: Path) -
     assert second.mode == "projection_delta"
     assert second.base_snapshot_id == first.snapshot_id
     assert second.state_status == "incremental"
+
+
+
+def test_projection_checkpoints_sqlite_wal_antigravity_and_extra_clients(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ag_dir = home / ".gemini" / "antigravity" / "conversations"
+    ag_cli_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+    ag_dir.mkdir(parents=True)
+    ag_cli_dir.mkdir(parents=True)
+
+    db_path = ag_dir / "conv-1.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, tokens INTEGER)")
+    conn.execute("INSERT INTO turns VALUES (1, 500)")
+    conn.commit()
+
+    cli_db = ag_cli_dir / "cli-1.db"
+    with sqlite3.connect(cli_db) as c2:
+        c2.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, tokens INTEGER)")
+        c2.execute("INSERT INTO turns VALUES (1, 120)")
+
+    _write(home / ".claude" / "projects" / "proj-a" / "s1.jsonl", '{"usage":{"input_tokens":10}}\n')
+    _write(home / ".dsh" / "sessions" / "sess-1" / "session.v4.jsonl", '{"usage":{"total":42}}\n')
+    _write(home / ".grok" / "sessions" / "proj" / "prompt_history.jsonl", '{"tokens":7}\n')
+
+    config = load_config(_config(tmp_path, home))
+    first = refresh_local_home_projection(config)
+
+    # Append a new WAL frame while keeping conv-1.db open in WAL mode without checkpointing
+    conn.execute("INSERT INTO turns VALUES (2, 900)")
+    conn.commit()
+    second = refresh_local_home_projection(config)
+    conn.close()
+
+    assert {"antigravity-extension", "antigravity-cli", "claude", "dsh", "grok"}.issubset(set(first.clients))
+    assert second.files_written >= 1
+
+    projected_ag_db = next((local_home_projection_root(config) / ".raw" / "antigravity-extension").rglob("conv-1.db"))
+    with sqlite3.connect(projected_ag_db) as verify_conn:
+        rows = verify_conn.execute("SELECT SUM(tokens) FROM turns").fetchone()
+    assert rows[0] == 1400
