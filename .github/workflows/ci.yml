@@ -3,7 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'README*.md'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +21,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,7 +33,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends restic zstd libarchive-tools
           restic version
           bsdtar --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "native/asv-core -> target"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -35,7 +41,7 @@ jobs:
         run: |
           cargo test --manifest-path native/asv-core/Cargo.toml
           cargo build --release --manifest-path native/asv-core/Cargo.toml
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Set up Python
