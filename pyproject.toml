@@ -24,7 +24,8 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+norecursedirs = [".*", ".worktrees", "native", "dist", "build", ".venv"]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 addopts = "-m 'not restic_integration'"
 markers = [
