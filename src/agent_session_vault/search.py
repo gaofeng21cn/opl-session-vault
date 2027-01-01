@@ -6,11 +6,13 @@ import contextlib
 import fcntl
 import gzip
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
 from typing import Any, Iterator
+import uuid
 
 from .config import VaultConfig
 
@@ -125,10 +127,7 @@ def _extract_chunks_from_file(file_path: Path) -> tuple[str, str, list[tuple[str
     chunks: list[tuple[str, str]] = []
 
     if file_path.name.lower().endswith(".json") and not file_path.name.lower().endswith(".jsonl"):
-        try:
-            obj = json.loads(file_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            return session_id, last_ts, chunks
+        obj = json.loads(file_path.read_text(encoding="utf-8", errors="replace"))
         if isinstance(obj, dict):
             session_id = str(obj.get("session_id") or obj.get("id") or session_id)
             last_ts = str(obj.get("updated_at") or obj.get("timestamp") or obj.get("created_at") or "")
@@ -191,9 +190,9 @@ def _candidate_roots(config: VaultConfig, extra_roots: list[Path] | None = None)
     return roots
 
 
-def _init_schema(conn: sqlite3.Connection) -> None:
+def _init_schema(conn: sqlite3.Connection, *, wal_mode: bool = True) -> None:
     conn.execute("PRAGMA busy_timeout=10000;")
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA journal_mode=WAL;" if wal_mode else "PRAGMA journal_mode=DELETE;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute(
         """
@@ -222,6 +221,43 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def _validate_schema(conn: sqlite3.Connection) -> None:
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    if not {"indexed_files", "session_chunks_fts"} <= tables:
+        raise sqlite3.DatabaseError("search index schema validation failed")
+    conn.execute("SELECT COUNT(*) FROM indexed_files").fetchone()
+    conn.execute("SELECT COUNT(*) FROM session_chunks_fts").fetchone()
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _cleanup_sqlite_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
@@ -266,23 +302,25 @@ def refresh_search_index(
                 "total_chunks": 0,
             }
 
-        conn = sqlite3.connect(target_db, timeout=10.0, isolation_level=None)
+        use_staging = force_rebuild or not target_db.is_file()
+        staging_db = (
+            target_db.with_name(f".{target_db.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.staging")
+            if use_staging
+            else target_db
+        )
+        conn: sqlite3.Connection | None = None
         try:
-            _init_schema(conn)
-            if force_rebuild:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    conn.execute("DELETE FROM indexed_files")
-                    conn.execute("DELETE FROM session_chunks_fts")
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
+            conn = sqlite3.connect(staging_db, timeout=10.0, isolation_level=None)
+            _init_schema(conn, wal_mode=not use_staging)
 
-            existing = {
-                row[0]: (int(row[1]), int(row[2]))
-                for row in conn.execute("SELECT file_path, mtime_ns, size_bytes FROM indexed_files").fetchall()
-            }
+            existing = (
+                {}
+                if use_staging
+                else {
+                    row[0]: (int(row[1]), int(row[2]))
+                    for row in conn.execute("SELECT file_path, mtime_ns, size_bytes FROM indexed_files").fetchall()
+                }
+            )
             seen_paths: set[str] = set()
             skipped_files = 0
             failed_files = 0
@@ -326,7 +364,7 @@ def refresh_search_index(
                             session_id, last_ts, chunks = _extract_chunks_from_file(fp)
                             post_st = fp.stat()
                             post_sig = (post_st.st_mtime_ns, post_st.st_size, post_st.st_ino)
-                        except (SearchIndexDecompressionError, OSError):
+                        except (SearchIndexDecompressionError, json.JSONDecodeError, OSError):
                             failed_files += 1
                             stable_read = False
                             break
@@ -377,9 +415,29 @@ def refresh_search_index(
                     conn.execute("ROLLBACK")
                     raise
 
+            _validate_schema(conn)
             total_row = conn.execute("SELECT COUNT(*), COALESCE(SUM(chunk_count), 0) FROM indexed_files").fetchone()
-        finally:
             conn.close()
+            conn = None
+
+            if use_staging:
+                _fsync_file(staging_db)
+                if target_db.is_file():
+                    try:
+                        with contextlib.closing(sqlite3.connect(target_db, timeout=1.0)) as old_conn:
+                            old_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    except sqlite3.Error:
+                        pass
+                    for suffix in ("-wal", "-shm"):
+                        target_db.with_name(target_db.name + suffix).unlink(missing_ok=True)
+                os.replace(staging_db, target_db)
+                _fsync_dir(target_db.parent)
+        finally:
+            if conn is not None:
+                conn.close()
+            if use_staging:
+                staging_db.unlink(missing_ok=True)
+                _cleanup_sqlite_sidecars(staging_db)
 
     return {
         "db_path": str(target_db),

@@ -26,8 +26,8 @@ def compact_archive(
         ("keep_weekly", keep_weekly),
         ("keep_monthly", keep_monthly),
     ):
-        if value is not None and value < 0:
-            raise ValueError(f"{name} must be a non-negative integer")
+        if value is not None and (isinstance(value, bool) or value <= 0):
+            raise ValueError(f"{name} must be a positive integer")
 
     backend = archive_backend(config)
     with backend.exclusive_operation_lock("archive-compact"):
@@ -35,62 +35,80 @@ def compact_archive(
 
         before_stats = repo.stats(mode="raw-data")
         has_retention = any(item is not None for item in (keep_last, keep_daily, keep_weekly, keep_monthly))
-        if has_retention:
-            source_tags = sorted(
-                {
-                    tag
-                    for snap in repo.snapshots(tags=("vault:archive",))
-                    for tag in snap.tags
-                    if tag.startswith("source:")
-                }
-            )
-            if source_tags:
-                per_source = {
-                    tag: repo.forget(
+        mutated = False
+        check_payload: dict[str, object] | None = None
+        vault_snapshots_compacted: list[str] = []
+        catalog_segments_pruned = 0
+        operation_summary: dict[str, object] = {}
+        mode = "prune"
+        active_exc: BaseException | None = None
+        try:
+            if has_retention:
+                source_tags = sorted(
+                    {
+                        tag
+                        for snap in repo.snapshots(tags=("vault:archive",))
+                        for tag in snap.tags
+                        if tag.startswith("source:")
+                    }
+                )
+                if not dry_run:
+                    mutated = True
+                if source_tags:
+                    per_source = {
+                        tag: repo.forget(
+                            keep_last=keep_last,
+                            keep_daily=keep_daily,
+                            keep_weekly=keep_weekly,
+                            keep_monthly=keep_monthly,
+                            prune=False,
+                            dry_run=dry_run,
+                            tags=(tag,),
+                            group_by="host",
+                        )
+                        for tag in source_tags
+                    }
+                    prune_summary = repo.prune(dry_run=dry_run, repack_small=repack_small)
+                    operation_summary = {"sources": per_source, "prune": prune_summary}
+                else:
+                    operation_summary = repo.forget(
                         keep_last=keep_last,
                         keep_daily=keep_daily,
                         keep_weekly=keep_weekly,
                         keep_monthly=keep_monthly,
-                        prune=False,
+                        prune=True,
                         dry_run=dry_run,
-                        tags=(tag,),
                         group_by="host",
+                        repack_small=repack_small,
                     )
-                    for tag in source_tags
-                }
-                prune_summary = repo.prune(dry_run=dry_run, repack_small=repack_small)
-                operation_summary: dict[str, object] = {"sources": per_source, "prune": prune_summary}
+                mode = "forget_prune"
             else:
-                operation_summary = repo.forget(
-                    keep_last=keep_last,
-                    keep_daily=keep_daily,
-                    keep_weekly=keep_weekly,
-                    keep_monthly=keep_monthly,
-                    prune=True,
-                    dry_run=dry_run,
-                    group_by="host",
-                    repack_small=repack_small,
-                )
-            mode = "forget_prune"
-        else:
-            operation_summary = repo.prune(dry_run=dry_run, repack_small=repack_small)
-            mode = "prune"
+                if not dry_run:
+                    mutated = True
+                operation_summary = repo.prune(dry_run=dry_run, repack_small=repack_small)
+                mode = "prune"
 
-        check_payload: dict[str, object] | None = None
-        if not dry_run and verify:
-            check_result = repo.check(read_data=True)
-            check_payload = check_result.to_payload()
-            if not check_result.ok:
-                raise RuntimeError(f"restic check --read-data failed after compaction: {check_payload}")
+            if not dry_run and verify:
+                check_result = repo.check(read_data=True)
+                check_payload = check_result.to_payload()
+                if not check_result.ok:
+                    raise RuntimeError(f"restic check --read-data failed after compaction: {check_payload}")
+        except BaseException as exc:
+            active_exc = exc
+            raise
+        finally:
+            if mutated:
+                try:
+                    vault_snapshots_compacted = backend.reconcile_compacted_snapshots()
+                    catalog_segments_pruned = prune_orphaned_catalog_segments(backend)
+                except Exception:
+                    if active_exc is None:
+                        raise
 
         after_stats = repo.stats(mode="raw-data")
         status = "planned" if dry_run else "verified"
-        vault_snapshots_compacted: list[str] = []
-        catalog_segments_pruned = 0
         receipt_path: str | None = None
         if not dry_run:
-            vault_snapshots_compacted = backend.reconcile_compacted_snapshots()
-            catalog_segments_pruned = prune_orphaned_catalog_segments(backend)
             resolved_machine_id = machine_id or load_or_create_machine_id(config)
             recorded = receipt(
                 config,

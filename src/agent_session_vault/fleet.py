@@ -4,10 +4,12 @@ from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 
 from .config import VaultConfig
 from .projection import (
@@ -138,6 +140,30 @@ def _should_attempt_ssh_projection_fallback(payload: dict[str, object]) -> bool:
     return True
 
 
+def _validate_remote_bundle_dir(remote_bundle_dir: object, chosen_host: str) -> str:
+    if not isinstance(remote_bundle_dir, str) or not remote_bundle_dir:
+        raise RuntimeError(f"remote SSH projection receipt missing bundle_dir on {chosen_host}")
+    if any(ch in remote_bundle_dir for ch in ("\x00", "\n", "\r")):
+        raise RuntimeError(f"remote SSH projection receipt has invalid bundle_dir on {chosen_host}")
+    parsed = PurePosixPath(remote_bundle_dir)
+    if not parsed.is_absolute() or ".." in parsed.parts:
+        raise RuntimeError(f"remote SSH projection receipt bundle_dir must be a safe absolute path on {chosen_host}")
+    return remote_bundle_dir
+
+
+def _drain_stderr_pipe(pipe, sink: bytearray, *, max_bytes: int = 65536) -> None:
+    try:
+        while True:
+            chunk = pipe.read(8192)
+            if not chunk:
+                break
+            sink.extend(chunk)
+            if len(sink) > max_bytes:
+                del sink[:-max_bytes]
+    finally:
+        pipe.close()
+
+
 def _run_ssh_projection_fallback(
     ssh_targets: list[str],
     script: str,
@@ -189,9 +215,7 @@ def _run_ssh_projection_fallback(
     if not lines:
         raise RuntimeError(f"remote SSH projection on {chosen_host} produced no JSON receipt")
     remote_receipt = json.loads(lines[-1])
-    remote_bundle_dir = remote_receipt.get("bundle_dir")
-    if not isinstance(remote_bundle_dir, str) or not remote_bundle_dir:
-        raise RuntimeError(f"remote SSH projection receipt missing bundle_dir on {chosen_host}")
+    remote_bundle_dir = _validate_remote_bundle_dir(remote_receipt.get("bundle_dir"), chosen_host)
 
     if local_bundle_dir.exists():
         shutil.rmtree(local_bundle_dir)
@@ -199,10 +223,22 @@ def _run_ssh_projection_fallback(
     fetch_cmd = [
         *ssh_base,
         chosen_host,
-        f"tar -cf - -C {json.dumps(remote_bundle_dir)} .",
+        f"tar -cf - -C {shlex.quote(remote_bundle_dir)} .",
     ]
-    with subprocess.Popen(fetch_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as remote_tar:
+    remote_err_buf = bytearray()
+    stderr_thread: threading.Thread | None = None
+    remote_rc: int | None = None
+    unpack_rc: int | None = None
+    remote_tar = subprocess.Popen(fetch_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
         assert remote_tar.stdout is not None
+        assert remote_tar.stderr is not None
+        stderr_thread = threading.Thread(
+            target=_drain_stderr_pipe,
+            args=(remote_tar.stderr, remote_err_buf),
+            daemon=True,
+        )
+        stderr_thread.start()
         unpack = subprocess.run(
             ["bsdtar", "-xf", "-", "-C", str(local_bundle_dir)],
             stdin=remote_tar.stdout,
@@ -210,14 +246,32 @@ def _run_ssh_projection_fallback(
             timeout=min(timeout_seconds, 600),
             check=False,
         )
+        unpack_rc = unpack.returncode
         remote_tar.stdout.close()
         remote_rc = remote_tar.wait(timeout=15)
-        remote_err = (remote_tar.stderr.read().decode("utf-8", errors="replace") if remote_tar.stderr else "").strip()
-    if remote_rc != 0 or unpack.returncode != 0:
+    except BaseException:
+        shutil.rmtree(local_bundle_dir, ignore_errors=True)
+        raise
+    finally:
+        if remote_tar.stdout is not None and not remote_tar.stdout.closed:
+            remote_tar.stdout.close()
+        if remote_tar.poll() is None:
+            remote_tar.terminate()
+            try:
+                remote_tar.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                remote_tar.kill()
+                remote_tar.wait(timeout=5)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5)
+        elif remote_tar.stderr is not None and not remote_tar.stderr.closed:
+            remote_tar.stderr.close()
+    remote_err = remote_err_buf.decode("utf-8", errors="replace").strip()
+    if remote_rc != 0 or unpack_rc != 0:
         shutil.rmtree(local_bundle_dir, ignore_errors=True)
         raise RuntimeError(
             f"failed fetching remote projection bundle from {chosen_host}: "
-            f"tar={remote_rc} bsdtar={unpack.returncode} {remote_err[-300:]}"
+            f"tar={remote_rc} bsdtar={unpack_rc} {remote_err[-300:]}"
         )
     return {
         "transport": "ssh_readonly_fallback",

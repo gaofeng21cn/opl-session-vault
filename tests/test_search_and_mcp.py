@@ -138,3 +138,83 @@ def test_corrupt_zstd_never_poisons_fts_watermark_and_indexes_once_repaired(tmp_
     hits = search_sessions(cfg, "TLA+ model checking", reindex=False)
     assert hits["count"] == 1
     assert hits["hits"][0]["session_id"] == "sess-zst"
+
+
+def test_corrupt_json_does_not_poison_watermark_and_recovers(tmp_path: Path) -> None:
+    cfg_path = _write_test_config(tmp_path)
+    cfg = load_config(cfg_path)
+    json_session = cfg.paths.projection_home / ".codex" / "sess-bad.json"
+    json_session.parent.mkdir(parents=True, exist_ok=True)
+    json_session.write_text('{"session_id": "sess-bad", "messages": [{"role": "user", "content": "initial valid entry"}]}', encoding="utf-8")
+
+    first = refresh_search_index(cfg)
+    assert first["indexed_files"] == 1
+    assert first["failed_files"] == 0
+
+    # Temporarily corrupt the JSON file (different size/mtime): must fail without wiping old index or advancing watermark.
+    json_session.write_text('{"session_id": "sess-bad", "messages": [TRUNCATED', encoding="utf-8")
+    corrupt = refresh_search_index(cfg)
+    assert corrupt["indexed_files"] == 0
+    assert corrupt["failed_files"] == 1
+    preserved = search_sessions(cfg, "initial valid entry", reindex=False)
+    assert preserved["count"] == 1
+
+    # Repair file -> indexed immediately because corrupt read was never watermarked.
+    json_session.write_text('{"session_id": "sess-bad", "messages": [{"role": "user", "content": "recovered json payload"}]}', encoding="utf-8")
+    repaired = refresh_search_index(cfg)
+    assert repaired["indexed_files"] == 1
+    assert repaired["failed_files"] == 0
+    hits = search_sessions(cfg, "recovered json payload", reindex=False)
+    assert hits["count"] == 1
+    assert hits["hits"][0]["session_id"] == "sess-bad"
+
+
+def test_force_rebuild_uses_staging_db_and_preserves_index_on_crash(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    import agent_session_vault.search as search_mod
+
+    cfg_path = _write_test_config(tmp_path)
+    cfg = load_config(cfg_path)
+    sample = cfg.paths.projection_home / ".codex" / "sess-keep.jsonl"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    sample.write_text(json.dumps({"session_id": "sess-keep", "content": "survivor index record"}) + "\n", encoding="utf-8")
+
+    first = refresh_search_index(cfg)
+    assert first["total_files"] == 1
+    db_path = Path(first["db_path"])
+
+    def boom(_path: Path):
+        raise RuntimeError("simulated crash during rebuild scan")
+
+    monkeypatch.setattr(search_mod, "_extract_chunks_from_file", boom)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        refresh_search_index(cfg, force_rebuild=True)
+
+    # Existing index stays intact & searchable and no staging file leaks.
+    hits = search_sessions(cfg, "survivor index record", reindex=False)
+    assert hits["count"] == 1
+    assert hits["hits"][0]["session_id"] == "sess-keep"
+    assert not list(db_path.parent.glob("*.staging*"))
+
+
+def test_initial_build_does_not_expose_empty_db_on_failure(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    import agent_session_vault.search as search_mod
+
+    cfg_path = _write_test_config(tmp_path)
+    cfg = load_config(cfg_path)
+    sample = cfg.paths.projection_home / ".codex" / "sess-first.jsonl"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    sample.write_text(json.dumps({"session_id": "sess-first", "content": "first build content"}) + "\n", encoding="utf-8")
+    db_path = search_mod.default_search_db_path(cfg)
+
+    def boom(_path: Path):
+        raise RuntimeError("simulated crash before publish")
+
+    monkeypatch.setattr(search_mod, "_extract_chunks_from_file", boom)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        refresh_search_index(cfg, db_path=db_path)
+
+    # Target DB must not exist as an empty schema-less file that would break concurrent readers.
+    assert not db_path.exists()
+    assert not list(db_path.parent.glob("*.staging*"))

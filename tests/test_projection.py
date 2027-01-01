@@ -444,3 +444,126 @@ def test_remote_helper_retries_transient_sqlite_source_change(tmp_path: Path) ->
     assert result["sha256"]
     blob_path = blob_root / str(result["sha256"])
     assert blob_path.read_bytes()[18:20] == b"\x01\x01"
+
+
+def test_copy_sqlite_wal_failure_does_not_fallback_or_advance_watermark(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    import agent_session_vault.projection as proj_mod
+
+    home = tmp_path / "home"
+    ag_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+    ag_dir.mkdir(parents=True)
+    db_path = ag_dir / "conv-wal.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, tokens INTEGER)")
+    conn.execute("INSERT INTO turns VALUES (1, 100)")
+    conn.commit()
+    conn.execute("INSERT INTO turns VALUES (2, 250)")
+    conn.commit()
+    assert Path(f"{db_path}-wal").is_file() and Path(f"{db_path}-wal").stat().st_size > 0
+
+    codex_file = home / ".codex" / "sessions" / "ok.jsonl"
+    _write(codex_file, '{"type":"event_msg","payload":{"type":"token_count","total":1}}\n')
+    config = load_config(_config(tmp_path, home))
+
+    orig_connect = sqlite3.connect
+    fail_backup = {"active": True}
+
+    class FailingConn:
+        def __init__(self, real):
+            self._real = real
+
+        def backup(self, target):
+            if fail_backup["active"]:
+                raise sqlite3.OperationalError("database is locked")
+            return self._real.backup(target)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    def patched_connect(database, *args, **kwargs):
+        real = orig_connect(database, *args, **kwargs)
+        if isinstance(database, str) and "conv-wal.db" in database and "mode=ro" in database:
+            return FailingConn(real)
+        return real
+
+    monkeypatch.setattr(proj_mod.sqlite3, "connect", patched_connect)
+
+    # Direct call cleans partial destination & sidecars and raises instead of copy2 fallback.
+    direct_dst = tmp_path / "direct.db"
+    direct_dst.write_bytes(b"stale")
+    Path(f"{direct_dst}-wal").write_bytes(b"stale-wal")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        proj_mod._copy_sqlite_or_file(db_path, direct_dst)
+    assert not direct_dst.exists()
+    assert not Path(f"{direct_dst}-wal").exists()
+
+    # Local refresh projects unrelated codex file, skips advancing failed DB watermark, then raises.
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        refresh_local_home_projection(config)
+
+    state_path = local_home_projection_root(config) / ".local-home-projection-state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["status"] == "partial"
+    assert str(codex_file.resolve()) in state["files"]
+    assert str(db_path.resolve()) not in state["files"]
+    assert not list((local_home_projection_root(config) / ".raw").rglob("conv-wal.db"))
+
+    # Recovery: next refresh retries the WAL DB, captures all WAL frames, and marks state valid.
+    fail_backup["active"] = False
+    recovered = refresh_local_home_projection(config)
+    conn.close()
+    assert recovered.files_skipped == 1
+    assert recovered.files_written == 1
+    state_after = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state_after["status"] == "valid"
+    assert str(db_path.resolve()) in state_after["files"]
+    projected_db = next((local_home_projection_root(config) / ".raw").rglob("conv-wal.db"))
+    with orig_connect(projected_db.as_uri() + "?mode=ro", uri=True) as verify_conn:
+        assert verify_conn.execute("SELECT SUM(tokens) FROM turns").fetchone()[0] == 350
+
+
+def test_remote_helper_retries_sqlite_error_and_fails_loudly(tmp_path: Path) -> None:
+    import pytest
+
+    source_home = tmp_path / "source-home"
+    ag_dir = source_home / ".gemini" / "antigravity-cli" / "conversations"
+    ag_dir.mkdir(parents=True)
+    db_path = ag_dir / "conv-err.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, tokens INTEGER)")
+        conn.execute("INSERT INTO turns VALUES (1, 100)")
+
+    ns: dict[str, object] = {}
+    exec(_remote_helper_source(), ns)
+    orig_copy = ns["_copy_sqlite_or_file"]
+    attempts = {"n": 0}
+
+    def transient_fail(src: Path, dst: Path) -> dict[str, int]:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise sqlite3.OperationalError("transient busy")
+        return orig_copy(src, dst)
+
+    ns["_copy_sqlite_or_file"] = transient_fail
+    res = ns["_project_to_blob"](
+        {"client": "antigravity-cli", "source_path": db_path, "destination": "antigravity-cli/root/conv-err.db"},
+        tmp_path / "blobs",
+    )
+    assert attempts["n"] == 2
+    assert res["sha256"]
+
+    def always_fail(src: Path, dst: Path) -> dict[str, int]:
+        attempts["n"] += 1
+        raise sqlite3.OperationalError("persistent lock")
+
+    ns["_copy_sqlite_or_file"] = always_fail
+    attempts["n"] = 0
+    with pytest.raises(sqlite3.OperationalError, match="persistent lock"):
+        ns["_project_to_blob"](
+            {"client": "antigravity-cli", "source_path": db_path, "destination": "antigravity-cli/root/conv-err.db"},
+            tmp_path / "blobs",
+        )
+    assert attempts["n"] == 3
