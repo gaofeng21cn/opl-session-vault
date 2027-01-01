@@ -93,12 +93,12 @@ class ResticArchiveBackend:
             )
 
     @contextlib.contextmanager
-    def exclusive_operation_lock(self, operation: str, *, blocking: bool = True) -> Iterator[None]:
-        """Serialize mutating archive operations (publish, compact, prune-apply) against each other."""
+    def _operation_lock(self, operation: str, *, exclusive: bool, blocking: bool = True) -> Iterator[None]:
         self.ensure_writable()
         self.ensure_ready()
         with self.operation_lock_path.open("a+", encoding="utf-8") as lock_file:
-            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            flags = mode if blocking else (mode | fcntl.LOCK_NB)
             try:
                 fcntl.flock(lock_file.fileno(), flags)
             except BlockingIOError as exc:
@@ -110,6 +110,18 @@ class ResticArchiveBackend:
                 yield
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    @contextlib.contextmanager
+    def exclusive_operation_lock(self, operation: str, *, blocking: bool = True) -> Iterator[None]:
+        """Serialize mutating archive operations (publish, compact, prune-apply) against each other and restores."""
+        with self._operation_lock(operation, exclusive=True, blocking=blocking):
+            yield
+
+    @contextlib.contextmanager
+    def shared_operation_lock(self, operation: str, *, blocking: bool = True) -> Iterator[None]:
+        """Allow concurrent restores while blocking mutating compact/prune/publish operations."""
+        with self._operation_lock(operation, exclusive=False, blocking=blocking):
+            yield
 
     def detect_format(self) -> str | None:
         """Read-only format detection without touching or locking the archive root."""

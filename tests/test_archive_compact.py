@@ -226,3 +226,103 @@ def test_exclusive_operation_lock_and_receipt_before_local_watermark(tmp_path: P
     assert res.reason == "cycle_receipt_write_failed"
     state_path = resolve_active_config_dir(config.paths.home.expanduser()) / "archive-cycle-state.json"
     assert not state_path.exists()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"keep_last": 0},
+        {"keep_last": -1},
+        {"keep_daily": 0},
+        {"keep_weekly": 0},
+        {"keep_monthly": -2},
+        {"keep_last": True},
+    ],
+)
+def test_compact_archive_rejects_non_positive_retention(tmp_path: Path, kwargs: dict[str, int]) -> None:
+    _, config, source = _setup(tmp_path)
+    _write_session(source / "archived_sessions" / "a.jsonl", "s-a", "alpha")
+    init_backend(config)
+    assert archive_cycle(config, machine_id="machine-1", due_only=False).status == "verified"
+
+    with pytest.raises(ValueError, match="positive integer"):
+        compact_archive(config, **kwargs)
+    assert len(archive_backend(config).restic().snapshots()) == 1
+
+
+def test_compact_archive_reconciles_even_when_check_fails(tmp_path: Path, monkeypatch) -> None:
+    from agent_session_vault.archive_backend import COMPACT_TOMBSTONE_NAME
+    from agent_session_vault.archive_catalog import query_catalog
+
+    _, config, source = _setup(tmp_path)
+    _write_session(source / "archived_sessions" / "a.jsonl", "s-a", "alpha")
+    init_backend(config)
+    first = archive_cycle(config, machine_id="machine-1", due_only=False)
+    assert first.status == "verified"
+
+    (source / "archived_sessions" / "a.jsonl").unlink()
+    _write_session(source / "archived_sessions" / "b.jsonl", "s-b", "beta")
+    second = archive_cycle(config, machine_id="machine-1", due_only=False)
+    assert second.status == "verified"
+
+    repo = archive_backend(config).restic()
+    monkeypatch.setattr(
+        type(repo),
+        "check",
+        lambda self, read_data=False: ResticCheckResult(False, 1, ("pack-corrupt",), False, False, {"num_errors": 1}),
+    )
+
+    with pytest.raises(RuntimeError, match="restic check --read-data failed"):
+        compact_archive(config, keep_last=1, dry_run=False, verify=True, machine_id="machine-1")
+
+    backend = archive_backend(config)
+    committed_names = [p.name for p in backend.iter_snapshot_dirs()]
+    assert committed_names == [second.snapshot_ids[0]]
+    first_dir = backend.root / "snapshots" / "machine-1" / first.snapshot_ids[0]
+    assert (first_dir / COMPACT_TOMBSTONE_NAME).is_file()
+    assert not (first_dir / "COMMITTED").exists()
+    assert [e.session_id for e in query_catalog(config, client="all")] == ["s-b"]
+
+
+def test_restore_and_pull_hold_shared_operation_lock_against_compact(tmp_path: Path, monkeypatch) -> None:
+    from agent_session_vault.archive_backend import ArchiveBackendError
+    from agent_session_vault.archive_restore import build_restore_plan, pull_archive, restore_plan
+    from agent_session_vault.archive_sources import load_or_create_machine_id
+
+    _, config, source = _setup(tmp_path)
+    archived_file = source / "archived_sessions" / "a.jsonl"
+    _write_session(archived_file, "s-a", "alpha")
+    init_backend(config)
+    local_machine_id = load_or_create_machine_id(config)
+    assert archive_cycle(config, machine_id=local_machine_id, due_only=False).status == "verified"
+
+    backend = archive_backend(config)
+    # Concurrent shared locks succeed; exclusive lock conflicts with shared and vice versa.
+    with backend.shared_operation_lock("archive-restore"):
+        with backend.shared_operation_lock("archive-pull", blocking=False):
+            with pytest.raises(ArchiveBackendError, match="archive operation lock is held"):
+                with backend.exclusive_operation_lock("archive-compact", blocking=False):
+                    pass
+    with backend.exclusive_operation_lock("archive-compact"):
+        with pytest.raises(ArchiveBackendError, match="archive operation lock is held"):
+            with backend.shared_operation_lock("archive-restore", blocking=False):
+                pass
+
+    orig_restore_entries = ResticArchiveBackend.restore_entries
+    lock_checks: list[bool] = []
+
+    def checking_restore_entries(self, restic_snapshot_id: str, members: tuple[str, ...], target: Path):
+        with pytest.raises(ArchiveBackendError, match="archive operation lock is held"):
+            with self.exclusive_operation_lock("archive-compact", blocking=False):
+                pass
+        lock_checks.append(True)
+        return orig_restore_entries(self, restic_snapshot_id, members, target)
+
+    monkeypatch.setattr(ResticArchiveBackend, "restore_entries", checking_restore_entries)
+
+    plan = build_restore_plan(config, destination=tmp_path / "staging-restore", session_id="s-a")
+    assert restore_plan(config, plan)["status"] == "verified"
+
+    archived_file.unlink()
+    assert pull_archive(config, in_place=True, client="codex", session_id="s-a")["status"] == "verified"
+    assert lock_checks == [True, True]

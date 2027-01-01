@@ -200,3 +200,112 @@ def test_run_json_accepts_exit_code_one_with_valid_json_object(monkeypatch) -> N
 
     monkeypatch.setattr("agent_session_vault.fleet.subprocess.run", lambda *args, **kwargs: Completed())
     assert _run_json(["opl-fleet", "data-job", "run", "gaofeng-mbp-m1max"], timeout_seconds=10) == skipped_payload
+
+
+@pytest.mark.parametrize(
+    "bad_dir",
+    [
+        "",
+        "relative/path",
+        "/tmp/../etc",
+        "/tmp/bad\x00dir",
+        "/tmp/bad\ndir",
+    ],
+)
+def test_validate_remote_bundle_dir_rejects_unsafe_paths(bad_dir: str) -> None:
+    from agent_session_vault.fleet import _validate_remote_bundle_dir
+
+    with pytest.raises(RuntimeError, match="bundle_dir"):
+        _validate_remote_bundle_dir(bad_dir, "node-a")
+
+
+def test_ssh_fallback_quotes_cmd_subst_and_drains_large_stderr(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import sys
+    from agent_session_vault.fleet import _run_ssh_projection_fallback
+
+    marker = tmp_path / "pwned_marker"
+    remote_dir = tmp_path / f"bundle-$(touch {marker})"
+    remote_dir.mkdir(parents=True)
+    (remote_dir / "hello.txt").write_text("safe-payload\n", encoding="utf-8")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        f"""#!{sys.executable}
+import json, subprocess, sys
+cmd = sys.argv[-1]
+if "sys.version_info" in cmd:
+    print("3")
+    sys.exit(0)
+if cmd == "python3 -":
+    print(json.dumps({{"bundle_dir": {str(remote_dir)!r}}}))
+    sys.exit(0)
+# Write 128 KiB to stderr (2x typical 64 KiB pipe capacity) before streaming tar to stdout.
+sys.stderr.buffer.write(b"W" * 131072 + b"\\n")
+sys.stderr.buffer.flush()
+rc = subprocess.call(["/bin/sh", "-c", cmd])
+sys.exit(rc)
+""",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    local_dest = tmp_path / "fetched"
+    result = _run_ssh_projection_fallback(
+        ["fake-host"],
+        "print('noop')",
+        local_dest,
+        timeout_seconds=15,
+    )
+    assert result is not None
+    assert result["transport"] == "ssh_readonly_fallback"
+    assert not marker.exists()
+    assert (local_dest / "hello.txt").read_text(encoding="utf-8") == "safe-payload\n"
+
+
+def test_ssh_fallback_terminates_and_reaps_timed_out_child(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import subprocess
+    import sys
+    from agent_session_vault.fleet import _run_ssh_projection_fallback
+
+    pid_file = tmp_path / "child.pid"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        f"""#!{sys.executable}
+import json, os, signal, sys, time
+cmd = sys.argv[-1]
+if "sys.version_info" in cmd:
+    print("3")
+    sys.exit(0)
+if cmd == "python3 -":
+    print(json.dumps({{"bundle_dir": "/tmp/fake-remote-bundle"}}))
+    sys.exit(0)
+open({str(pid_file)!r}, "w").write(str(os.getpid()))
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    local_dest = tmp_path / "timeout-dest"
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_ssh_projection_fallback(
+            ["fake-host"],
+            "print('noop')",
+            local_dest,
+            timeout_seconds=1,
+        )
+    assert not local_dest.exists()
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+

@@ -727,8 +727,10 @@ def _copy_sqlite_or_file(source_path: Path, dest_path: Path) -> dict[str, int]:
                     "token_events": 0,
                 }
             except sqlite3.Error:
-                if dest_path.exists():
-                    dest_path.unlink()
+                dest_path.unlink(missing_ok=True)
+                for suffix in ("-wal", "-shm", "-journal"):
+                    dest_path.with_name(dest_path.name + suffix).unlink(missing_ok=True)
+                raise
     shutil.copy2(source_path, dest_path)
     return {
         "source_bytes": source_path.stat().st_size,
@@ -890,12 +892,18 @@ def refresh_local_home_projection(
         native_project_batch(batch_candidates) if len(batch_candidates) >= 2 else None
     )
 
+    sqlite_errors: list[sqlite3.Error] = []
     for item, source_key, signature, destination in pending_writes:
         dest_key = str(destination)
-        if batch_results is not None and dest_key in batch_results and destination.is_file():
-            result = batch_results[dest_key]
-        else:
-            result = _project_local_file(item, destination)
+        try:
+            if batch_results is not None and dest_key in batch_results and destination.is_file():
+                result = batch_results[dest_key]
+            else:
+                result = _project_local_file(item, destination)
+        except sqlite3.Error as exc:
+            files_written -= 1
+            sqlite_errors.append(exc)
+            continue
         source_bytes_total += result["source_bytes"]
         dest_bytes_total += result["dest_bytes"]
         token_events_total += result.get("token_events", 0)
@@ -929,7 +937,7 @@ def refresh_local_home_projection(
                 "schema_version": 1,
                 "projector_version": CODEX_PROJECTION_VERSION,
                 "openclaw_projector_version": OPENCLAW_PROJECTION_VERSION,
-                "status": "valid",
+                "status": "partial" if sqlite_errors else "valid",
                 "source_home": str(config.paths.home),
                 "projection_home": str(config.paths.projection_home),
                 "updated_at": datetime.now(UTC).isoformat(),
@@ -937,6 +945,8 @@ def refresh_local_home_projection(
             }
         )
         _write_json_file(state_path, state)
+        if sqlite_errors:
+            raise sqlite_errors[0]
 
     return LocalHomeProjectionResult(
         machine_root=machine_root,
@@ -1512,7 +1522,13 @@ def _project_to_blob(item, blob_root):
             if item["client"] == "codex":
                 result = _build_codex_projection_file(source_path, temporary)
             elif item["client"] in {"antigravity-cli", "antigravity-extension"}:
-                result = _copy_sqlite_or_file(source_path, temporary)
+                try:
+                    result = _copy_sqlite_or_file(source_path, temporary)
+                except sqlite3.Error:
+                    if attempt < 2:
+                        time.sleep(0.2)
+                        continue
+                    raise
             elif item["client"] in {"gemini", "antigravity", "zcode", "claude", "dsh", "grok"}:
                 shutil.copy2(source_path, temporary)
                 result = {

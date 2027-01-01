@@ -175,48 +175,47 @@ def _extract_and_verify_batches(
 
 def restore_plan(config: VaultConfig, plan: RestorePlan) -> dict[str, object]:
     backend = archive_backend(config)
-    backend.ensure_writable()
-    backend.ensure_ready()
-    destination = Path(plan.destination).expanduser()
-    snapshots = {path.name: backend.load_verified_metadata(path) for path in backend.iter_snapshot_dirs()}
+    with backend.shared_operation_lock("archive-restore"):
+        destination = Path(plan.destination).expanduser()
+        snapshots = {path.name: backend.load_verified_metadata(path) for path in backend.iter_snapshot_dirs()}
 
-    grouped: dict[str, list[tuple[CatalogEntry, ArchiveFileRecord, str, Path]]] = defaultdict(list)
-    targets: set[Path] = set()
-    for entry in plan.entries:
-        published = snapshots.get(entry.snapshot_id)
-        if published is None:
-            raise ValueError(f"snapshot referenced by restore plan is missing: {entry.snapshot_id}")
-        restic_id = published.snapshot.restic_snapshot_id
-        if not restic_id:
-            raise ValueError(f"snapshot has no restic snapshot binding: {entry.snapshot_id}")
-        matched = next(
-            (
-                (manifest, record)
-                for manifest in published.manifests
-                for record in manifest.files
-                if manifest.source.source_id == entry.source_id and record.path == entry.path
-            ),
-            None,
+        grouped: dict[str, list[tuple[CatalogEntry, ArchiveFileRecord, str, Path]]] = defaultdict(list)
+        targets: set[Path] = set()
+        for entry in plan.entries:
+            published = snapshots.get(entry.snapshot_id)
+            if published is None:
+                raise ValueError(f"snapshot referenced by restore plan is missing: {entry.snapshot_id}")
+            restic_id = published.snapshot.restic_snapshot_id
+            if not restic_id:
+                raise ValueError(f"snapshot has no restic snapshot binding: {entry.snapshot_id}")
+            matched = next(
+                (
+                    (manifest, record)
+                    for manifest in published.manifests
+                    for record in manifest.files
+                    if manifest.source.source_id == entry.source_id and record.path == entry.path
+                ),
+                None,
+            )
+            if matched is None:
+                raise ValueError(f"restore entry is missing from snapshot manifest: {entry.path}")
+            manifest, record = matched
+            member = validate_relative_path(record.member or _member_from_record(manifest.source, record))
+            relative = Path(validate_relative_path(entry.path))
+            target = destination / relative
+            if plan.collision_policy == "error" and (target in targets or target.exists()):
+                raise FileExistsError(target)
+            targets.add(target)
+            grouped[restic_id].append((entry, record, member, target))
+
+        destination.mkdir(parents=True, exist_ok=True)
+        restored, sqlite_verified = _extract_and_verify_batches(
+            backend,
+            grouped,
+            prefix="asv-restic-restore-",
+            place_fn=_copy_overwrite,
+            verify_openclaw_sqlite=True,
         )
-        if matched is None:
-            raise ValueError(f"restore entry is missing from snapshot manifest: {entry.path}")
-        manifest, record = matched
-        member = validate_relative_path(record.member or _member_from_record(manifest.source, record))
-        relative = Path(validate_relative_path(entry.path))
-        target = destination / relative
-        if plan.collision_policy == "error" and (target in targets or target.exists()):
-            raise FileExistsError(target)
-        targets.add(target)
-        grouped[restic_id].append((entry, record, member, target))
-
-    destination.mkdir(parents=True, exist_ok=True)
-    restored, sqlite_verified = _extract_and_verify_batches(
-        backend,
-        grouped,
-        prefix="asv-restic-restore-",
-        place_fn=_copy_overwrite,
-        verify_openclaw_sqlite=True,
-    )
 
     return {
         "status": "verified",
@@ -342,98 +341,97 @@ def pull_archive(
         }
 
     backend = archive_backend(config)
-    backend.ensure_writable()
-    backend.ensure_ready()
-    snapshot_dirs = {path.name: path for path in backend.iter_snapshot_dirs(machine_id=local_machine_id)}
-    snapshots = {}
-    for sid in sorted({entry.snapshot_id for entry in entries}):
-        snapshot_dir = snapshot_dirs.get(sid)
-        if snapshot_dir is None:
-            raise ValueError(f"snapshot referenced by restore plan is missing: {sid}")
-        snapshots[sid] = backend.load_verified_metadata(snapshot_dir)
+    with backend.shared_operation_lock("archive-pull"):
+        snapshot_dirs = {path.name: path for path in backend.iter_snapshot_dirs(machine_id=local_machine_id)}
+        snapshots = {}
+        for sid in sorted({entry.snapshot_id for entry in entries}):
+            snapshot_dir = snapshot_dirs.get(sid)
+            if snapshot_dir is None:
+                raise ValueError(f"snapshot referenced by restore plan is missing: {sid}")
+            snapshots[sid] = backend.load_verified_metadata(snapshot_dir)
 
-    configured_roots = {_resolve_source_path(config, item.path): item for item in config.archive.source_paths}
-    grouped: dict[str, list[tuple[CatalogEntry, ArchiveFileRecord, str, Path]]] = defaultdict(list)
-    planned_items: list[tuple[CatalogEntry, ArchiveFileRecord, str, Path]] = []
-    targets: set[Path] = set()
-    skipped_non_archived = 0
+        configured_roots = {_resolve_source_path(config, item.path): item for item in config.archive.source_paths}
+        grouped: dict[str, list[tuple[CatalogEntry, ArchiveFileRecord, str, Path]]] = defaultdict(list)
+        planned_items: list[tuple[CatalogEntry, ArchiveFileRecord, str, Path]] = []
+        targets: set[Path] = set()
+        skipped_non_archived = 0
 
-    for entry in entries:
-        published = snapshots[entry.snapshot_id]
-        restic_id = published.snapshot.restic_snapshot_id
-        if not restic_id:
-            raise ValueError(f"snapshot has no restic snapshot binding: {entry.snapshot_id}")
-        manifest, record = _match_snapshot_member(published, entry)
-        if manifest.source.machine_id != local_machine_id or manifest.source.client != client:
-            raise ValueError(f"snapshot source identity mismatch for in-place restore: {entry.path}")
-        root = Path(manifest.source.root_path)
-        if root not in configured_roots or not root.is_dir():
-            raise ValueError(f"in-place target root is not configured on this host: {root}")
-        _ensure_no_symlinks(root)
-        member = validate_relative_path(record.member or _member_from_record(manifest.source, record))
-        if client == "codex" and PurePosixPath(member).parts[:1] != ("archived_sessions",):
-            skipped_non_archived += 1
-            continue
-        target = root / Path(member)
-        if not target.is_relative_to(root):
-            raise ValueError(f"in-place target escapes configured root: {target}")
-        if client == "antigravity" and _antigravity_session_id(root, target) != session_id:
-            raise ValueError(f"Antigravity archive member does not match session {session_id}: {member}")
-        if client == "claude" and not member.endswith(".jsonl"):
-            raise ValueError(f"Claude archive member is not a JSONL transcript: {member}")
-        _ensure_no_symlinks(target)
-        if target in targets or target.exists() or target.is_symlink():
-            raise FileExistsError(target)
-        targets.add(target)
-        item = (entry, record, member, target)
-        grouped[restic_id].append(item)
-        planned_items.append(item)
+        for entry in entries:
+            published = snapshots[entry.snapshot_id]
+            restic_id = published.snapshot.restic_snapshot_id
+            if not restic_id:
+                raise ValueError(f"snapshot has no restic snapshot binding: {entry.snapshot_id}")
+            manifest, record = _match_snapshot_member(published, entry)
+            if manifest.source.machine_id != local_machine_id or manifest.source.client != client:
+                raise ValueError(f"snapshot source identity mismatch for in-place restore: {entry.path}")
+            root = Path(manifest.source.root_path)
+            if root not in configured_roots or not root.is_dir():
+                raise ValueError(f"in-place target root is not configured on this host: {root}")
+            _ensure_no_symlinks(root)
+            member = validate_relative_path(record.member or _member_from_record(manifest.source, record))
+            if client == "codex" and PurePosixPath(member).parts[:1] != ("archived_sessions",):
+                skipped_non_archived += 1
+                continue
+            target = root / Path(member)
+            if not target.is_relative_to(root):
+                raise ValueError(f"in-place target escapes configured root: {target}")
+            if client == "antigravity" and _antigravity_session_id(root, target) != session_id:
+                raise ValueError(f"Antigravity archive member does not match session {session_id}: {member}")
+            if client == "claude" and not member.endswith(".jsonl"):
+                raise ValueError(f"Claude archive member is not a JSONL transcript: {member}")
+            _ensure_no_symlinks(target)
+            if target in targets or target.exists() or target.is_symlink():
+                raise FileExistsError(target)
+            targets.add(target)
+            item = (entry, record, member, target)
+            grouped[restic_id].append(item)
+            planned_items.append(item)
 
-    if not planned_items:
-        if client == "codex" and skipped_non_archived > 0:
-            raise ValueError(
-                f"no archived_sessions member found for Codex session {session_id}; in-place restore only recalls archived_sessions (use --destination for staging restore)"
-            )
-        return {
-            "status": "no_matches",
-            "mode": "in_place",
-            "client": client,
-            "session_id": session_id,
-            "restored_files": 0,
-            "sqlite_verified_files": 0,
-            "restored": [],
-        }
+        if not planned_items:
+            if client == "codex" and skipped_non_archived > 0:
+                raise ValueError(
+                    f"no archived_sessions member found for Codex session {session_id}; in-place restore only recalls archived_sessions (use --destination for staging restore)"
+                )
+            return {
+                "status": "no_matches",
+                "mode": "in_place",
+                "client": client,
+                "session_id": session_id,
+                "restored_files": 0,
+                "sqlite_verified_files": 0,
+                "restored": [],
+            }
 
-    if dry_run:
-        return {
-            "status": "planned",
-            "mode": "in_place",
-            "dry_run": True,
-            "client": client,
-            "session_id": session_id,
-            "file_count": len(planned_items),
-            "total_bytes": sum(entry.bytes for entry, _, _, _ in planned_items),
-            "skipped_non_archived_files": skipped_non_archived,
-            "entries": [
-                {
-                    "path": entry.path,
-                    "destination": str(target),
-                    "client": entry.client,
-                    "session_id": entry.session_id,
-                    "bytes": entry.bytes,
-                    "sha256": entry.sha256,
-                }
-                for entry, _, _, target in planned_items
-            ],
-        }
+        if dry_run:
+            return {
+                "status": "planned",
+                "mode": "in_place",
+                "dry_run": True,
+                "client": client,
+                "session_id": session_id,
+                "file_count": len(planned_items),
+                "total_bytes": sum(entry.bytes for entry, _, _, _ in planned_items),
+                "skipped_non_archived_files": skipped_non_archived,
+                "entries": [
+                    {
+                        "path": entry.path,
+                        "destination": str(target),
+                        "client": entry.client,
+                        "session_id": entry.session_id,
+                        "bytes": entry.bytes,
+                        "sha256": entry.sha256,
+                    }
+                    for entry, _, _, target in planned_items
+                ],
+            }
 
-    restored, _ = _extract_and_verify_batches(
-        backend,
-        grouped,
-        prefix="asv-restic-pull-",
-        place_fn=_link_nonclobber,
-        verify_openclaw_sqlite=False,
-    )
+        restored, _ = _extract_and_verify_batches(
+            backend,
+            grouped,
+            prefix="asv-restic-pull-",
+            place_fn=_link_nonclobber,
+            verify_openclaw_sqlite=False,
+        )
     return {
         "status": "verified",
         "mode": "in_place",
